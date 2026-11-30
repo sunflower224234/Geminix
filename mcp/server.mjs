@@ -1,8 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
+import { openChatStore } from './chat-store.mjs';
 import {
   CODEX_PERMISSION_MODES,
   CODEX_SANDBOX_MODES,
@@ -14,6 +18,7 @@ import {
   compactCodexThread,
   createWarmCodexPool,
   forkCodexThread,
+  normalizeCwdPath,
   probeCodexThread,
   resolveThreadPermissionParams,
   startCodexRun,
@@ -50,9 +55,24 @@ const PROGRESS_THROTTLE_MS = 1_000;
 const MAX_OUTPUT_SCHEMA_BYTES = 65_536;
 const DEFAULT_WARM_IDLE_MS = 0;
 const MAX_RECENT_ACTIVITIES = 5;
-const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
+const MAX_RECENT_COMPLETED_JOBS = 5;
+const MAX_FILE_CHANGE_ENTRIES = 30;
+const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const MONITOR_RESOURCE_URI = 'ui://codex-subagent/monitor.html';
+const MONITOR_MIME_TYPE = 'text/html;profile=mcp-app';
+const MONITOR_HTML_PATH = path.join(pluginRoot, 'ui', 'monitor.html');
+const MAX_CHAT_BACKGROUND_BYTES = 700 * 1024;
+const DEFAULT_CHAT_BACKGROUND = Object.freeze({
+  version: 1, hasImage: false, filename: null, mimeType: null, softness: 35, revision: null,
+});
+const CHAT_BACKGROUND_MIME_TYPES = new Map([
+  ['chat-background.jpg', 'image/jpeg'],
+  ['chat-background.png', 'image/png'],
+  ['chat-background.webp', 'image/webp'],
+  ['chat-background.gif', 'image/gif'],
+]);
 
 const TOOL_PARAM_KEYS = new Set([
   'description',
@@ -155,7 +175,7 @@ const SUBAGENT_CODEX_TOOL = Object.freeze({
       reasoningEffort: {
         type: 'string',
         enum: REASONING_EFFORTS,
-        description: 'Optional reasoning effort override ("low", "medium", "high", "xhigh").',
+        description: 'Optional reasoning effort override ("low", "medium", "high", "xhigh", "max", "ultra").',
       },
     },
   },
@@ -206,6 +226,423 @@ const LIST_SESSIONS_TOOL = Object.freeze({
     properties: {},
   },
 });
+
+const MONITOR_TOOL = Object.freeze({
+  name: 'subagent_codex_monitor',
+  title: 'Codex 研发群',
+  description:
+    'Open the Codex collaboration group chat with live jobs, file changes, and steer/cancel controls.',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    properties: { cwd: { type: 'string' } },
+  },
+  _meta: {
+    ui: { resourceUri: MONITOR_RESOURCE_URI },
+    'com.google.antigravity/ui': {
+      entrypoints: [{ type: 'aux_pane', title: 'Codex 研发群' }],
+    },
+  },
+});
+
+const APP_SNAPSHOT_TOOL = Object.freeze({
+  name: 'app_snapshot',
+  description: 'App-only: fetch the current Codex Monitor snapshot (optionally including saved background image data).',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      includeBackground: { type: 'boolean' },
+    },
+  },
+  _meta: {
+    ui: { visibility: ['app'] },
+  },
+});
+
+const APP_STEER_TOOL = Object.freeze({
+  name: 'app_steer',
+  description: 'App-only: steer a running Codex job from the Monitor UI.',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['jobId', 'steer'],
+    properties: {
+      jobId: { type: 'string' },
+      steer: { type: 'string' },
+    },
+  },
+  _meta: {
+    ui: { visibility: ['app'] },
+  },
+});
+
+const APP_CANCEL_TOOL = Object.freeze({
+  name: 'app_cancel',
+  description: 'App-only: cancel a running Codex job from the Monitor UI.',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['jobId'],
+    properties: {
+      jobId: { type: 'string' },
+    },
+  },
+  _meta: {
+    ui: { visibility: ['app'] },
+  },
+});
+
+const APP_CLOSE_SESSION_TOOL = Object.freeze({
+  name: 'app_close',
+  description: 'App-only: close an idle persistent Codex session or start a fresh group chat topic.',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      cwd: { type: 'string' },
+      sessionKey: { type: 'string' },
+      threadId: { type: 'string' },
+      newTopic: { type: 'boolean' },
+    },
+  },
+  _meta: {
+    ui: { visibility: ['app'] },
+  },
+});
+
+const APP_SET_DEFAULTS_TOOL = Object.freeze({
+  name: 'app_config',
+  description: 'App-only: update default Codex model, reasoningEffort, or group chat background settings.',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      model: { type: 'string' },
+      reasoningEffort: { type: 'string' },
+      bgDataUrl: { type: 'string' },
+      bgSoftness: { type: 'number' },
+      bgClear: { type: 'boolean' },
+    },
+  },
+  _meta: {
+    ui: { visibility: ['app'] },
+  },
+});
+
+const CHAT_TOOL = {
+  name: 'subagent_codex_chat',
+  description: 'Post a concise architecture update, review verdict, or reply from 哈基米 (Gemini) into the 3-way collaboration group chat.',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['message'],
+    properties: {
+      message: { type: 'string', minLength: 1 },
+      kind: { type: 'string', enum: ['chat', 'review', 'status'], default: 'chat' },
+      target: { type: 'string', enum: ['user', 'codex', 'all'], default: 'all' },
+      sessionKey: { type: 'string' },
+      cwd: { type: 'string' },
+    },
+  },
+};
+
+function appChatTool(name, description, properties, required = []) {
+  return {
+    name: `app_${name}`,
+    description,
+    inputSchema: { type: 'object', additionalProperties: false, properties, required },
+    _meta: { ui: { visibility: ['app'] } },
+  };
+}
+
+const APP_CHAT_POST_TOOL = appChatTool('chat_post', 'Post a user message to the Codex group chat.', {
+  text: { type: 'string', minLength: 1 },
+  target: { type: 'string', enum: ['gemini', 'codex', 'all'], default: 'gemini' },
+  sessionKey: { type: 'string' },
+  cwd: { type: 'string' },
+}, ['text']);
+
+const APP_SEND_CODEX_TOOL = appChatTool('send_codex', 'Send a user message (with optional local images or base64 screenshots) to Codex or steer its active turn.', {
+  text: { type: 'string' },
+  images: { type: 'array', items: { type: 'string' } },
+  imageDataUrls: {
+    type: 'array',
+    items: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['dataUrl'],
+      properties: {
+        dataUrl: { type: 'string' },
+        filename: { type: 'string' },
+      },
+    },
+  },
+  cwd: { type: 'string' },
+  sessionKey: { type: 'string' },
+  sandbox: { type: 'string', enum: ['read-only', 'workspace-write'], default: 'workspace-write' },
+  description: { type: 'string' },
+});
+
+const APP_NEW_TOPIC_TOOL = appChatTool('new_topic', 'Start a new topic by closing the current Codex session.', {
+  cwd: { type: 'string' },
+  sessionKey: { type: 'string' },
+});
+
+const APP_UPLOAD_IMAGE_TOOL = appChatTool('upload_image', 'Save a screenshot for a Codex group chat turn.', {
+  dataUrl: { type: 'string', minLength: 1 },
+  filename: { type: 'string' },
+}, ['dataUrl']);
+
+const APP_CLEAR_CHAT_TOOL = appChatTool('clear_chat', 'Clear a room or the entire group chat history.', {
+  roomId: { type: 'string' },
+});
+
+const APP_SET_CWD_TOOL = appChatTool('set_cwd', 'Set the default workspace of the group chat.', {
+  cwd: { type: 'string' },
+}, ['cwd']);
+
+const APP_SET_BACKGROUND_TOOL = appChatTool('set_background', 'Set or clear the group chat background and adjust its softness.', {
+  dataUrl: { type: 'string', minLength: 1 },
+  softness: { type: 'number', minimum: 0, maximum: 100 },
+  clear: { type: 'boolean' },
+});
+
+const APP_GET_BACKGROUND_TOOL = appChatTool('get_background', 'Read the saved group chat background image and softness.', {});
+
+function validateChatArgs(tool, args) {
+  if (!isPlainObject(args)) throw new Error(`${tool.name}: arguments must be an object`);
+  const { properties, required } = tool.inputSchema;
+  for (const [key, value] of Object.entries(args)) {
+    if (!Object.hasOwn(properties, key)) throw new Error(`${tool.name}: unknown argument "${key}"`);
+    const schema = properties[key];
+    if (schema.type === 'array') continue; // Image paths are validated by validateLocalImages.
+    if (typeof value !== schema.type || (schema.type === 'number' && !Number.isFinite(value))) {
+      throw new Error(`${tool.name}: "${key}" must be a ${schema.type}`);
+    }
+    if (schema.enum && !schema.enum.includes(value)) {
+      throw new Error(`${tool.name}: "${key}" must be one of ${schema.enum.join(', ')}`);
+    }
+  }
+  for (const key of required) {
+    if (!args[key]?.trim()) throw new Error(`${tool.name}: "${key}" must be a non-empty string`);
+  }
+  return args;
+}
+
+function readCodexTomlDefaults(codexHome) {
+  const baseDir = codexHome || path.join(os.homedir(), '.codex');
+  const tomlPath = path.join(baseDir, 'config.toml');
+  try {
+    const raw = readFileSync(tomlPath, 'utf8');
+    let model = null;
+    let reasoningEffort = null;
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      if (line.startsWith('[')) break; // Stop at first TOML table section.
+      const mModel = line.match(/^model\s*=\s*"([^"]+)"/);
+      if (mModel) model = mModel[1];
+      const mEffort = line.match(/^model_reasoning_effort\s*=\s*"([^"]+)"/);
+      if (mEffort) reasoningEffort = mEffort[1];
+    }
+    return { model, reasoningEffort };
+  } catch {
+    return { model: null, reasoningEffort: null };
+  }
+}
+
+function readCodexAvailableModels(codexHome) {
+  const baseDir = codexHome || path.join(os.homedir(), '.codex');
+  const cachePath = path.join(baseDir, 'models_cache.json');
+  try {
+    const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
+    if (!Array.isArray(parsed?.models)) return [];
+    return parsed.models
+      .filter((m) => m && (!m.visibility || m.visibility === 'list') && typeof m.slug === 'string' && m.slug.trim())
+      .map((m) => ({
+        slug: m.slug.trim(),
+        displayName: typeof m.display_name === 'string' && m.display_name.trim() ? m.display_name.trim() : m.slug.trim(),
+        defaultReasoningLevel: typeof m.default_reasoning_level === 'string' ? m.default_reasoning_level : null,
+        efforts: Array.isArray(m.supported_reasoning_levels)
+          ? m.supported_reasoning_levels.map((lvl) => lvl?.effort).filter((e) => typeof e === 'string' && e)
+          : [],
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function extractResultText(finalResult) {
+  return finalResult.content
+    .filter((block) => block.type === 'text')
+    .map((block) => block.text)
+    .join('\n')
+    .replace(/\n*\[codex-thread [^\]]*\](?:\n\[CONTEXT_WARNING\][^\n]*)?\s*$/, '')
+    .trim();
+}
+
+function makeShortDescription(text) {
+  return Array.from(text).slice(0, 36).join('').trimEnd();
+}
+
+function defaultGroupSessionKeyForCwd(cwd) {
+  const hash = createHash('sha256').update(normalizeCwdPath(cwd)).digest('hex').slice(0, 8);
+  const base = path.basename(cwd).replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'workspace';
+  return `group-${base}-${hash}`;
+}
+
+function unquoteGitPath(rawPath) {
+  const trimmed = rawPath.trim();
+  if (!trimmed.startsWith('"') || !trimmed.endsWith('"')) return trimmed;
+  return trimmed.slice(1, -1).replace(/\\(["\\])/g, '$1');
+}
+
+function countFileLinesBounded(filePath, maxBytes = 102_400) {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size === 0) return 0;
+    if (st.size > maxBytes) return null;
+    const text = readFileSync(filePath, 'utf8');
+    const lines = text.split(/\r?\n/);
+    if (lines.length > 0 && lines[lines.length - 1] === '') {
+      lines.pop();
+    }
+    return lines.length;
+  } catch {
+    return null;
+  }
+}
+
+function collectWorkspaceFileChanges(cwd, filesHint = []) {
+  const empty = { files: [], totals: { filesChangedCount: 0, totalAdded: 0, totalDeleted: 0 } };
+  if (typeof cwd !== 'string' || !cwd.trim()) return empty;
+
+  let repoRoot = null;
+  try {
+    repoRoot = execFileSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      windowsHide: true,
+    }).trim();
+  } catch {
+    repoRoot = null;
+  }
+
+  if (!repoRoot) {
+    const fallbackFiles = (Array.isArray(filesHint) ? filesHint : []).slice(0, MAX_FILE_CHANGE_ENTRIES).map((f) => ({
+      path: String(f),
+      fullPath: path.resolve(cwd, String(f)),
+      added: null,
+      deleted: null,
+      status: 'modified',
+    }));
+    return {
+      files: fallbackFiles,
+      totals: { filesChangedCount: fallbackFiles.length, totalAdded: 0, totalDeleted: 0 },
+    };
+  }
+
+  const byRelPath = new Map();
+  try {
+    const numstat = execFileSync('git', ['-C', cwd, 'diff', '--numstat', 'HEAD'], {
+      encoding: 'utf8',
+      timeout: 2000,
+      windowsHide: true,
+    });
+    for (const line of numstat.split(/\r?\n/)) {
+      if (!line) continue;
+      const parts = line.split('\t');
+      if (parts.length < 3) continue;
+      const added = parts[0] === '-' ? null : Number.parseInt(parts[0], 10);
+      const deleted = parts[1] === '-' ? null : Number.parseInt(parts[1], 10);
+      const relPath = unquoteGitPath(parts.slice(2).join('\t'));
+      byRelPath.set(relPath, {
+        path: relPath,
+        fullPath: path.resolve(repoRoot, relPath),
+        added: Number.isFinite(added) ? added : null,
+        deleted: Number.isFinite(deleted) ? deleted : null,
+        status: 'modified',
+      });
+    }
+  } catch {
+    // Ignore diff errors on repos without HEAD or transient lock.
+  }
+
+  try {
+    const porcelain = execFileSync('git', ['-C', cwd, 'status', '--porcelain=v1', '-uall'], {
+      encoding: 'utf8',
+      timeout: 2000,
+      windowsHide: true,
+    });
+    for (const line of porcelain.split(/\r?\n/)) {
+      if (!line || line.length < 4) continue;
+      const code = line.slice(0, 2);
+      let relPath = line.slice(3);
+      const arrowIdx = relPath.indexOf(' -> ');
+      if (arrowIdx >= 0) relPath = relPath.slice(arrowIdx + 4);
+      relPath = unquoteGitPath(relPath);
+      if (code === '??') {
+        const fullPath = path.resolve(repoRoot, relPath);
+        if (!byRelPath.has(relPath)) {
+          byRelPath.set(relPath, {
+            path: relPath,
+            fullPath,
+            added: countFileLinesBounded(fullPath),
+            deleted: 0,
+            status: 'added',
+          });
+        }
+      } else if (byRelPath.has(relPath)) {
+        const entry = byRelPath.get(relPath);
+        if (code.includes('A')) entry.status = 'added';
+        else if (code.includes('D')) entry.status = 'deleted';
+      }
+    }
+  } catch {
+    // Ignore status errors.
+  }
+
+  let allFiles;
+  if (Array.isArray(filesHint) && filesHint.length > 0) {
+    const matched = [];
+    const seen = new Set();
+    for (const hint of filesHint) {
+      const hintStr = String(hint).replace(/\\/g, '/');
+      const fullHint = path.resolve(cwd, hintStr);
+      const relFromRepo = path.relative(repoRoot, fullHint).replace(/\\/g, '/');
+      const entry = byRelPath.get(relFromRepo) ?? byRelPath.get(hintStr) ?? {
+        path: hintStr,
+        fullPath: fullHint,
+        added: null,
+        deleted: null,
+        status: 'modified',
+      };
+      if (!seen.has(entry.path)) {
+        seen.add(entry.path);
+        matched.push(entry);
+      }
+    }
+    allFiles = matched;
+  } else {
+    allFiles = [...byRelPath.values()];
+  }
+  let totalAdded = 0;
+  let totalDeleted = 0;
+  for (const f of allFiles) {
+    if (typeof f.added === 'number') totalAdded += f.added;
+    if (typeof f.deleted === 'number') totalDeleted += f.deleted;
+  }
+
+  return {
+    files: allFiles.slice(0, MAX_FILE_CHANGE_ENTRIES),
+    totals: {
+      filesChangedCount: allFiles.length,
+      totalAdded,
+      totalDeleted,
+    },
+  };
+}
 
 function logError(message) {
   process.stderr.write(`[${SERVER_NAME}] ${message}\n`);
@@ -595,6 +1032,9 @@ function loadConfig() {
   const storePath = process.env.CODEX_SESSION_STORE_PATH?.trim()
     ? path.resolve(process.env.CODEX_SESSION_STORE_PATH.trim())
     : path.join(pluginRoot, 'data', 'codex-subagent-sessions.json');
+  const chatStorePath = process.env.CODEX_CHAT_STORE_PATH?.trim()
+    ? path.resolve(process.env.CODEX_CHAT_STORE_PATH.trim())
+    : path.join(path.dirname(storePath), 'codex-subagent-chat.json');
   const jobsDir = resolveIsolatedJobsDir(storePath);
 
   const wrapperPath = process.env.CODEX_WRAPPER_PATH?.trim() || undefined;
@@ -616,6 +1056,7 @@ function loadConfig() {
     maxSessions,
     warmIdleMs,
     storePath,
+    chatStorePath,
     jobsDir,
     wrapperPath,
     codexAnchorPath,
@@ -822,12 +1263,72 @@ function snapshotTelemetry(job) {
 
 async function main() {
   const config = loadConfig();
+  const tomlDefaults = readCodexTomlDefaults(config.codexHome);
+  const runtimeDefaults = {
+    model: config.model ?? null,
+    reasoningEffort: config.reasoningEffort ?? null,
+  };
+  const recentCompletedJobs = [];
+  const getEffectiveDefaults = () => ({
+    model: runtimeDefaults.model ?? config.model ?? tomlDefaults.model ?? null,
+    reasoningEffort: runtimeDefaults.reasoningEffort ?? config.reasoningEffort ?? tomlDefaults.reasoningEffort ?? null,
+    modelSource: runtimeDefaults.model ? 'monitor' : config.model ? 'env' : tomlDefaults.model ? 'config.toml' : 'default',
+    effortSource: runtimeDefaults.reasoningEffort ? 'monitor' : config.reasoningEffort ? 'env' : tomlDefaults.reasoningEffort ? 'config.toml' : 'default',
+  });
+  const recordJobChat = (job, record) => {
+    try {
+      record();
+    } catch (error) {
+      // Keep model job receipts and waits available when writing chat history fails.
+      logError(`failed to write chat history for job ${job.id}: ${error.message}`);
+    }
+  };
 
   const store = await openCodexSessionStore({
     file: config.storePath,
     ttlMs: config.ttlMs,
     maxSessions: config.maxSessions,
   });
+  const chatStore = openChatStore({ file: config.chatStorePath });
+  const chatBackgroundDir = path.dirname(config.storePath);
+  const chatBackgroundMetaPath = path.join(chatBackgroundDir, 'chat-background.json');
+
+  function readChatBackgroundMeta() {
+    try {
+      const meta = JSON.parse(readFileSync(chatBackgroundMetaPath, 'utf8'));
+      if (!isPlainObject(meta) || meta.version !== 1 || typeof meta.hasImage !== 'boolean'
+          || !Number.isInteger(meta.softness) || meta.softness < 0 || meta.softness > 100
+          || (meta.hasImage
+            ? !CHAT_BACKGROUND_MIME_TYPES.has(meta.filename) || CHAT_BACKGROUND_MIME_TYPES.get(meta.filename) !== meta.mimeType
+              || typeof meta.revision !== 'string' || !/^[0-9a-f]{8}$/.test(meta.revision)
+            : meta.filename !== null || meta.mimeType !== null || meta.revision !== null)) {
+        throw new Error(`Invalid chat background metadata: ${chatBackgroundMetaPath}`);
+      }
+      if (meta.hasImage && !statSync(path.join(chatBackgroundDir, meta.filename)).isFile()) {
+        return { ...DEFAULT_CHAT_BACKGROUND };
+      }
+      return meta;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      return { ...DEFAULT_CHAT_BACKGROUND };
+    }
+  }
+
+  function writeChatBackgroundFile(file, contents) {
+    mkdirSync(chatBackgroundDir, { recursive: true });
+    const tmp = `${file}.${randomUUID()}.tmp`;
+    writeFileSync(tmp, contents, { mode: 0o600, flag: 'wx' });
+    try {
+      renameSync(tmp, file);
+    } catch (error) {
+      rmSync(tmp, { force: true });
+      throw error;
+    }
+  }
+
+  function writeChatBackgroundMeta(meta) {
+    writeChatBackgroundFile(chatBackgroundMetaPath, JSON.stringify(meta, null, 2) + '\n');
+  }
 
   const diskJobs = createDiskJobStore(config.jobsDir, {
     serverName: SERVER_NAME,
@@ -984,8 +1485,10 @@ async function main() {
   };
 
   const buildRunningResponse = (job) => {
-    job.publishedRunning = true;
-    persistJobReceiptIfUnclaimed(job);
+    if (!job._autoClaimOnSettle) {
+      job.publishedRunning = true;
+      persistJobReceiptIfUnclaimed(job);
+    }
     return {
       content: [
         {
@@ -1037,6 +1540,7 @@ async function main() {
       ]);
       waitCancel.abort();
       if (outcome.settled) {
+        if (job._autoClaimOnSettle) return outcome;
         const claimed = claimJob(job);
         return claimed === null
           ? { settled: true, alreadyClaimed: true }
@@ -1085,6 +1589,7 @@ async function main() {
       sessionKey: validated.sessionKey,
       threadId: validated.threadId,
       cwd: validated.cwd,
+      model: validated.model ?? null,
       startedAt: nowMs,
       lastActivityMonoMs: nowMono,
       lastActivityAt: new Date(nowMs).toISOString(),
@@ -1116,6 +1621,56 @@ async function main() {
       job.result = finalResult;
       job.activeActivities.clear();
       job.activeRun = null;
+      const changedHint = job.diffSummary?.files ?? [];
+      const fileChanges = changedHint.length > 0
+        ? collectWorkspaceFileChanges(job.cwd, changedHint)
+        : { files: [], totals: { filesChangedCount: 0, totalAdded: 0, totalDeleted: 0 } };
+      const fullText = extractResultText(finalResult);
+      const summary = fullText.length > 420 ? `${fullText.slice(0, 417)}...` : fullText;
+      const elapsedMs = Math.max(0, job.settledAt - job.startedAt);
+      const status = finalResult.isError ? 'failed' : 'completed';
+      recentCompletedJobs.unshift({
+        jobId: job.id,
+        description: job.description,
+        sessionKey: job.sessionKey ?? null,
+        threadId: job.threadId ?? null,
+        cwd: job.cwd,
+        status,
+        elapsedMs,
+        finishedAt: new Date(job.settledAt).toISOString(),
+        summary,
+        fileChanges: fileChanges.files,
+        totals: fileChanges.totals,
+        tokenUsage: job.tokenUsage ? { ...job.tokenUsage } : null,
+      });
+      if (recentCompletedJobs.length > MAX_RECENT_COMPLETED_JOBS) {
+        recentCompletedJobs.length = MAX_RECENT_COMPLETED_JOBS;
+      }
+      recordJobChat(job, () => {
+        if (!chatStore.hasJobResult(job.id)) {
+          chatStore.append({
+            sender: 'codex',
+            senderName: '啥子龙',
+            target: job._initiatedBy === 'user' ? 'user' : 'all',
+            kind: 'result',
+            text: job._cancelled ? '任务已取消。' : (summary || (finalResult.isError ? '任务执行失败。' : '任务已完成。')),
+            detail: fullText.length > 420 ? fullText : null,
+            jobId: job.id,
+            roomId: job._chatRoomId ?? job.sessionKey ?? 'default',
+            sessionKey: job.sessionKey,
+            cwd: job.cwd,
+            model: job.model ?? getEffectiveDefaults().model,
+            elapsedMs,
+            status: job._cancelled ? 'cancelled' : status,
+            fileChanges: fileChanges.files,
+            totals: fileChanges.totals,
+          });
+        }
+      });
+      if (job._autoClaimOnSettle) {
+        claimJob(job);
+        return finalResult;
+      }
       persistJobReceiptIfUnclaimed(job);
       if (jobs.has(job.id) && !job.claimed && job.expiryTimer === undefined) {
         job.expiryTimer = setTimeout(() => {
@@ -1130,8 +1685,11 @@ async function main() {
     return job;
   };
 
-  const startBackgroundCodexJob = (validated) => {
+  const startBackgroundCodexJob = (validated, initiatedBy = 'gemini', chatRoomId) => {
     const job = createJobRecord(validated);
+    job._initiatedBy = initiatedBy;
+    job._chatRoomId = chatRoomId;
+    job._autoClaimOnSettle = initiatedBy === 'user';
     const jobController = job.controller;
 
     const runPromise = (async () => {
@@ -1161,7 +1719,7 @@ async function main() {
               threadId: validated.threadId,
               cwd: validated.cwd,
               model: validated.explicitModel,
-              defaultModel: config.model,
+              defaultModel: validated.model,
               reconcileUncertain: makeUncertainReconcileFn(),
             },
             jobController.signal,
@@ -1186,7 +1744,7 @@ async function main() {
             },
             {
               cwd: validated.cwd,
-              model: config.model,
+              model: validated.model,
               explicitModel: validated.explicitModel,
               reasoningEffort: validated.reasoningEffort,
               outputSchema: validated.outputSchema,
@@ -1305,7 +1863,7 @@ async function main() {
             threadId: validated.threadId,
             cwd: validated.cwd,
             model: validated.explicitModel,
-            defaultModel: config.model,
+            defaultModel: validated.model,
             reconcileUncertain: makeUncertainReconcileFn(),
           },
           jobController.signal,
@@ -1330,7 +1888,7 @@ async function main() {
             permissionMode: validated.permissionMode,
             sandbox: validated.sandbox,
             explicitModel: validated.explicitModel,
-            model: config.model,
+            model: validated.model,
             config:
               validated.reasoningEffort !== undefined
                 ? { model_reasoning_effort: validated.reasoningEffort }
@@ -1404,10 +1962,10 @@ async function main() {
 
   const handleSubagentCodex = async (rawArgs, requestSignal, progressToken) => {
     const validated = validateSubagentArgs(rawArgs, {
-      model: config.model,
+      model: runtimeDefaults.model ?? config.model,
       permissionMode: config.permissionMode,
       sandbox: config.sandbox,
-      reasoningEffort: config.reasoningEffort,
+      reasoningEffort: runtimeDefaults.reasoningEffort ?? config.reasoningEffort,
       waitMs: config.waitMs,
     });
 
@@ -1456,7 +2014,7 @@ async function main() {
             targetSessionKey: validated.targetSessionKey,
             cwd: validated.cwd,
             model: validated.explicitModel,
-            defaultModel: config.model,
+            defaultModel: validated.model,
             reconcileUncertain: makeUncertainReconcileFn(),
             prune: (pruneOpts) =>
               store.prune({
@@ -1480,7 +2038,7 @@ async function main() {
             permissionMode: validated.permissionMode,
             sandbox: validated.sandbox,
             explicitModel: validated.explicitModel,
-            model: config.model,
+            model: validated.model,
             config:
               validated.reasoningEffort !== undefined
                 ? { model_reasoning_effort: validated.reasoningEffort }
@@ -1513,6 +2071,25 @@ async function main() {
       validated.action === 'compact'
         ? startBackgroundCompactJob(validated)
         : startBackgroundCodexJob(validated);
+    if (validated.action === 'run') {
+      recordJobChat(job, () => {
+        const preview = validated.prompt.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).join('\n');
+        chatStore.setDefaultCwd(validated.cwd);
+        chatStore.append({
+          sender: 'gemini',
+          senderName: '哈基米',
+          target: 'codex',
+          kind: 'dispatch',
+          text: `「${validated.description}」\n${preview.slice(0, 220)}`,
+          detail: validated.prompt.length > 220 ? validated.prompt : null,
+          jobId: job.id,
+          sessionKey: validated.sessionKey,
+          cwd: validated.cwd,
+          model: validated.model ?? getEffectiveDefaults().model,
+          sandbox: validated.sandbox ?? 'workspace-write',
+        });
+      });
+    }
 
     const detachProgress = attachProgressListener(job, progressToken);
     try {
@@ -1529,6 +2106,7 @@ async function main() {
       return buildRunningResponse(job);
     } catch (error) {
       // Explicit client cancellation on the initiating request tears down the job cleanly.
+      job._cancelled = true;
       job.controller.abort(error instanceof Error ? error : new Error(String(error)));
       await Promise.race([job.done, delay(5_000).catch(() => {})]);
       claimJob(job);
@@ -1538,7 +2116,7 @@ async function main() {
     }
   };
 
-  const handleSubagentCodexWait = async (rawArgs, requestSignal, progressToken) => {
+  const handleSubagentCodexWait = async (rawArgs, requestSignal, progressToken, { source = 'model' } = {}) => {
     const validated = validateWaitArgs(rawArgs, { waitMs: config.waitMs });
     const job = jobs.get(validated.jobId);
     if (!job) {
@@ -1582,6 +2160,7 @@ async function main() {
     }
 
     if (validated.cancel) {
+      job._cancelled = true;
       job.controller.abort(new Error('Cancelled via subagent_codex_wait'));
       await Promise.race([job.done, delay(5_000).catch(() => {})]);
       claimJob(job);
@@ -1619,6 +2198,16 @@ async function main() {
         ...steerImages.map((imagePath) => ({ type: 'localImage', path: imagePath })),
       ];
       await job.activeRun.steer(steerBlocks, { signal: requestSignal });
+      recordJobChat(job, () => chatStore.append({
+        sender: source === 'app' ? 'user' : 'gemini',
+        senderName: source === 'app' ? '你' : '哈基米',
+        target: 'codex',
+        kind: 'steer',
+        text: validated.steer,
+        jobId: job.id,
+        sessionKey: job.sessionKey,
+        cwd: job.cwd,
+      }));
     }
 
     const detachProgress = attachProgressListener(job, progressToken);
@@ -1639,6 +2228,86 @@ async function main() {
     }
   };
 
+  const buildMonitorSnapshot = () => {
+    const now = Date.now();
+    const sessions = store.list();
+    const inMemoryIds = new Set();
+    const activeJobs = [...jobs.values()].map((job) => {
+      inMemoryIds.add(job.id);
+      let fileChanges = job._cachedFileChanges ?? null;
+      if (job.diffSummary?.files?.length) {
+        const sig = `${job.diffSummary.filesChangedCount}:${job.diffSummary.files.join('|')}`;
+        if (job._fileChangesSig !== sig) {
+          fileChanges = collectWorkspaceFileChanges(job.cwd, job.diffSummary.files);
+          job._fileChangesSig = sig;
+          job._cachedFileChanges = fileChanges;
+        }
+      }
+      return {
+        jobId: job.id,
+        description: job.description,
+        sessionKey: job.sessionKey ?? null,
+        threadId: job.threadId ?? null,
+        cwd: job.cwd,
+        model: job.model ?? getEffectiveDefaults().model,
+        status: job.settled ? 'completed_unclaimed' : 'running',
+        elapsedMs: now - job.startedAt,
+        telemetry: snapshotTelemetry(job),
+        ...(fileChanges ? { fileChanges: fileChanges.files, totals: fileChanges.totals } : {}),
+      };
+    });
+    activeJobs.push(...diskJobs.listUnclaimed(inMemoryIds));
+    const chatMessages = chatStore.listMessages();
+    const defaultCwd = chatStore.getMeta().defaultCwd || sessions[0]?.cwd
+      || activeJobs[0]?.cwd || recentCompletedJobs[0]?.cwd || null;
+    const groupSessionKey = defaultCwd ? defaultGroupSessionKeyForCwd(defaultCwd) : null;
+    const knownWorkspaces = [...new Set([
+      defaultCwd,
+      ...[sessions, activeJobs, recentCompletedJobs, chatMessages].flatMap((items) => items.map((item) => item.cwd)),
+    ].filter(Boolean))];
+    const rooms = new Map();
+    const getRoom = (id, cwd) => {
+      if (!rooms.has(id)) {
+        rooms.set(id, { id, label: id === 'default' ? '默认群聊' : id, cwd: null, count: 0, running: false });
+      }
+      const room = rooms.get(id);
+      room.cwd ||= (id === 'default' ? defaultCwd : cwd) || cwd || null;
+      return room;
+    };
+    for (const session of sessions) {
+      if (session.sessionKey) {
+        getRoom(session.sessionKey === groupSessionKey ? 'default' : session.sessionKey, session.cwd);
+      }
+    }
+    for (const job of activeJobs) {
+      if (job.sessionKey || job.status === 'running') {
+        const id = job.sessionKey === groupSessionKey ? 'default' : job.sessionKey ?? 'default';
+        const room = getRoom(id, job.cwd);
+        room.running ||= job.status === 'running';
+      }
+    }
+    for (const message of [...chatMessages].reverse()) {
+      getRoom(message.roomId, message.cwd).count += 1;
+    }
+    rooms.delete('all');
+    const { hasImage, softness, revision } = readChatBackgroundMeta();
+    return {
+      sessions,
+      activeJobs,
+      recentCompletedJobs: [...recentCompletedJobs],
+      runtimeDefaults: { ...runtimeDefaults },
+      effectiveDefaults: getEffectiveDefaults(),
+      availableModels: readCodexAvailableModels(config.codexHome),
+      serverTime: now,
+      chatMessages,
+      defaultCwd,
+      groupSessionKey,
+      knownWorkspaces,
+      chatRooms: [{ id: 'all', label: '全部消息', count: chatMessages.length }, ...rooms.values()],
+      chatBackground: { hasImage, softness, revision },
+    };
+  };
+
   const handleListSessions = async (rawArgs) => {
     if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
       throw new Error('subagent_codex_list_sessions: arguments must be an object');
@@ -1646,30 +2315,374 @@ async function main() {
     if (isPlainObject(rawArgs) && Object.keys(rawArgs).length > 0) {
       throw new Error(`subagent_codex_list_sessions: unknown argument "${Object.keys(rawArgs)[0]}"`);
     }
-    const now = Date.now();
-    const sessions = store.list();
-    const inMemoryIds = new Set();
-    const activeJobs = [...jobs.values()].map((job) => {
-      inMemoryIds.add(job.id);
-      return {
-        jobId: job.id,
-        description: job.description,
-        sessionKey: job.sessionKey ?? null,
-        threadId: job.threadId ?? null,
-        cwd: job.cwd,
-        status: job.settled ? 'completed_unclaimed' : 'running',
-        elapsedMs: now - job.startedAt,
-        telemetry: snapshotTelemetry(job),
-      };
-    });
-    const persistedJobs = diskJobs.listUnclaimed(inMemoryIds);
+    const snapshot = buildMonitorSnapshot();
     return {
       content: [
         {
           type: 'text',
-          text: JSON.stringify({ sessions, activeJobs: [...activeJobs, ...persistedJobs] }, null, 2),
+          text: JSON.stringify({ sessions: snapshot.sessions, activeJobs: snapshot.activeJobs }, null, 2),
         },
       ],
+      structuredContent: snapshot,
+    };
+  };
+
+  const handleMonitor = async (rawArgs) => {
+    if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
+      throw new Error('subagent_codex_monitor: arguments must be an object');
+    }
+    if (rawArgs?.cwd !== undefined) chatStore.setDefaultCwd(assertUsableCwd('cwd', rawArgs.cwd));
+    const snapshot = buildMonitorSnapshot();
+    const runningCount = snapshot.activeJobs.filter((j) => j.status === 'running').length;
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Codex Monitor: ${runningCount} running job(s), ${snapshot.activeJobs.length} active/unclaimed job(s), ${snapshot.sessions.length} persistent session(s).`,
+        },
+      ],
+      structuredContent: snapshot,
+    };
+  };
+
+  const handleAppSnapshot = async (rawArgs = {}) => {
+    if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
+      throw new Error('subagent_codex_app_snapshot: arguments must be an object');
+    }
+    const snapshot = buildMonitorSnapshot();
+    if (rawArgs?.includeBackground === true) {
+      snapshot.chatBackgroundData = handleAppGetBackground({}).structuredContent;
+    }
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: snapshot,
+    };
+  };
+
+  const chatResponse = (text, isError = false) => ({
+    ...(isError ? { isError: true } : {}),
+    content: [{ type: 'text', text }],
+    structuredContent: buildMonitorSnapshot(),
+  });
+
+  const handleChat = (rawArgs) => {
+    const { message, kind = 'chat', target = 'all', sessionKey, cwd: rawCwd } = validateChatArgs(CHAT_TOOL, rawArgs);
+    const cwd = rawCwd === undefined ? undefined : assertUsableCwd('cwd', rawCwd);
+    if (cwd !== undefined) chatStore.setDefaultCwd(cwd);
+    chatStore.append({ sender: 'gemini', senderName: '哈基米', target, kind, text: message.trim(), sessionKey, cwd });
+    return chatResponse('Posted to group chat.');
+  };
+
+  const handleAppChatPost = (rawArgs) => {
+    const { text, target = 'gemini', sessionKey, cwd } = validateChatArgs(APP_CHAT_POST_TOOL, rawArgs);
+    chatStore.append({ sender: 'user', senderName: '你', target, kind: 'chat', text: text.trim(), sessionKey, cwd });
+    return chatResponse('已记录群消息。');
+  };
+
+  const latestJobCwd = () => {
+    const candidates = [
+      ...[...jobs.values()].map((job) => ({ cwd: job.cwd, at: job.settledAt ?? job.startedAt })),
+      ...recentCompletedJobs.map((job) => ({ cwd: job.cwd, at: Date.parse(job.finishedAt) })),
+      ...diskJobs.listUnclaimed(new Set(jobs.keys())).map((job) => ({ cwd: job.cwd, at: Date.parse(job.settledAt) })),
+    ];
+    return candidates.filter((job) => job.cwd).sort((a, b) => b.at - a.at)[0]?.cwd;
+  };
+
+  const handleAppSendCodex = async (rawArgs, requestSignal) => {
+    const args = validateChatArgs(APP_SEND_CODEX_TOOL, rawArgs);
+    const text = (args.text ?? '').trim();
+    const explicitSessionKey = args.sessionKey === undefined ? undefined : validateSessionKey(args.sessionKey);
+    const sessionCwd = explicitSessionKey === undefined
+      ? undefined : store.list().find((session) => session.sessionKey === explicitSessionKey)?.cwd;
+    const targetCwd = args.cwd ?? sessionCwd ?? chatStore.getMeta().defaultCwd ?? latestJobCwd();
+    if (targetCwd === undefined) {
+      return chatResponse('尚未设置工作区路径，请先在顶部设置工作区目录，或先 @哈基米 发起一次任务。', true);
+    }
+    const resolvedCwd = assertUsableCwd('cwd', targetCwd);
+    const rawImagePaths = Array.isArray(args.images) ? [...args.images] : [];
+    if (args.imageDataUrls !== undefined) {
+      if (!Array.isArray(args.imageDataUrls)) {
+        throw new Error(`${APP_SEND_CODEX_TOOL.name}: "imageDataUrls" must be an array`);
+      }
+      for (const item of args.imageDataUrls) {
+        const uploaded = handleAppUploadImage(item);
+        rawImagePaths.push(uploaded.structuredContent.path);
+      }
+    }
+    const validatedImages = validateLocalImages(rawImagePaths, resolvedCwd, { toolName: APP_SEND_CODEX_TOOL.name });
+    if (!text && !validatedImages.length) {
+      return chatResponse('请输入消息或附带截图。', true);
+    }
+    const effectiveSessionKey = explicitSessionKey ?? defaultGroupSessionKeyForCwd(resolvedCwd);
+    const roomId = explicitSessionKey || 'default';
+    const prompt = text || '请查看附带截图。';
+    const sandbox = args.sandbox ?? 'workspace-write';
+    const runningJobs = [...jobs.values()].filter((job) => !job.settled && !job.controller.signal.aborted);
+    const job = runningJobs.find((item) => item.sessionKey === effectiveSessionKey)
+      ?? (explicitSessionKey === undefined && runningJobs.length === 1 ? runningJobs[0] : undefined);
+    const recordUserMessage = () => chatStore.append({
+      sender: 'user', senderName: '你', target: 'codex', kind: 'chat', text, roomId,
+      sessionKey: effectiveSessionKey, cwd: resolvedCwd, sandbox,
+      images: validatedImages.length ? validatedImages.map((p) => ({ name: path.basename(p), path: p })) : null,
+    });
+    if (job?.activeRun && typeof job.activeRun.steer === 'function') {
+      await job.activeRun.steer([
+        { type: 'text', text: prompt },
+        ...validatedImages.map((p) => ({ type: 'localImage', path: p })),
+      ], { signal: requestSignal });
+      recordUserMessage();
+      return chatResponse('已向运行中的啥子龙发送纠偏指令。');
+    }
+    const validated = validateSubagentArgs({
+      description: args.description?.trim() || makeShortDescription(prompt),
+      prompt,
+      images: validatedImages,
+      cwd: resolvedCwd,
+      sessionKey: effectiveSessionKey,
+      sandbox,
+    }, {
+      permissionMode: config.permissionMode,
+      model: runtimeDefaults.model ?? config.model,
+      reasoningEffort: runtimeDefaults.reasoningEffort ?? config.reasoningEffort,
+      waitMs: config.waitMs,
+    });
+    recordUserMessage();
+    startBackgroundCodexJob(validated, 'user', roomId);
+    return chatResponse('已发送给啥子龙开始执行。');
+  };
+
+  const handleAppNewTopic = async (rawArgs, requestSignal) => {
+    const args = validateChatArgs(APP_NEW_TOPIC_TOOL, rawArgs);
+    const targetCwd = args.cwd ? assertUsableCwd('cwd', args.cwd) : chatStore.getMeta().defaultCwd;
+    const targetKey = args.sessionKey
+      ? validateSessionKey(args.sessionKey) : (targetCwd ? defaultGroupSessionKeyForCwd(targetCwd) : undefined);
+    if (targetCwd && targetKey) {
+      const owned = await store.getOwnedThread({ sessionKey: targetKey, cwd: targetCwd });
+      if (owned?.active || [...jobs.values()].some((job) => !job.settled && job.sessionKey === targetKey)) {
+        return chatResponse('啥子龙正在运行中，请先等待完成或取消后再新开话题。', true);
+      }
+      if (owned) {
+        await handleSubagentCodex({ action: 'close', cwd: targetCwd, sessionKey: targetKey }, requestSignal);
+      }
+    }
+    chatStore.append({
+      sender: 'system', senderName: '系统', kind: 'status', text: '已开启新话题，啥子龙将重新开始对话',
+      roomId: args.sessionKey || 'default', cwd: targetCwd ?? null,
+    });
+    return chatResponse('已开启新话题。');
+  };
+
+  const handleAppUploadImage = (rawArgs) => {
+    const { dataUrl } = validateChatArgs(APP_UPLOAD_IMAGE_TOOL, rawArgs);
+    const match = /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/.exec(dataUrl);
+    if (!match) throw new Error('截图必须是 PNG、JPEG、WebP 或 GIF 的 base64 数据。');
+    const [, mime, payload] = match;
+    const base64 = payload.replace(/\s/g, '');
+    const maxBytes = 10 * 1024 * 1024;
+    if (base64.length > 4 * Math.ceil(maxBytes / 3)) throw new Error('截图大小必须在 1 字节到 10 MiB 之间。');
+    const buf = Buffer.from(base64, 'base64');
+    if (buf.toString('base64') !== base64) throw new Error('截图的 base64 数据格式无效。');
+    if (buf.length < 1 || buf.length > maxBytes) throw new Error('截图大小必须在 1 字节到 10 MiB 之间。');
+
+    const ext = mime === 'jpeg' ? 'jpg' : mime;
+    const dir = path.join(path.dirname(config.storePath), 'chat-images');
+    const name = `${Date.now()}-${randomUUID().slice(0, 8)}.${ext}`;
+    const savedPath = path.join(dir, name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(savedPath, buf, { mode: 0o600, flag: 'wx' });
+    try {
+      const older = readdirSync(dir, { withFileTypes: true })
+        .filter((entry) => entry.isFile() && entry.name !== name)
+        .map((entry) => {
+          const file = path.join(dir, entry.name);
+          return { file, modified: statSync(file).mtimeMs };
+        })
+        .sort((a, b) => b.modified - a.modified);
+      for (const { file } of older.slice(39)) rmSync(file, { force: true });
+    } catch (error) {
+      logError(`failed to prune chat images: ${error.message}`);
+    }
+    return {
+      content: [{ type: 'text', text: savedPath }],
+      structuredContent: { path: savedPath, name, size: buf.length },
+    };
+  };
+
+  const handleAppClearChat = (rawArgs) => {
+    const { roomId } = validateChatArgs(APP_CLEAR_CHAT_TOOL, rawArgs);
+    chatStore.clear(roomId);
+    return chatResponse('已清空群聊记录。');
+  };
+
+  const handleAppSetCwd = (rawArgs) => {
+    const args = validateChatArgs(APP_SET_CWD_TOOL, rawArgs);
+    const cwd = assertUsableCwd('cwd', args.cwd);
+    chatStore.setDefaultCwd(cwd);
+    chatStore.append({ sender: 'system', senderName: '系统', kind: 'status', text: `工作区已切换至 ${cwd}`, cwd });
+    return chatResponse('已设置工作区。');
+  };
+
+  const handleAppSetBackground = (rawArgs) => {
+    const { dataUrl, softness, clear } = validateChatArgs(APP_SET_BACKGROUND_TOOL, rawArgs);
+    const meta = readChatBackgroundMeta();
+    const previousFilename = meta.filename;
+    if (softness !== undefined) meta.softness = Math.round(Math.min(100, Math.max(0, softness)));
+
+    if (clear === true) {
+      if (previousFilename) rmSync(path.join(chatBackgroundDir, previousFilename), { force: true });
+      writeChatBackgroundMeta({
+        ...DEFAULT_CHAT_BACKGROUND,
+        softness: softness === undefined ? DEFAULT_CHAT_BACKGROUND.softness : meta.softness,
+      });
+      return chatResponse('已恢复默认背景。');
+    }
+
+    if (dataUrl !== undefined) {
+      const match = /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/.exec(dataUrl);
+      if (!match) throw new Error('背景图片必须是 PNG、JPEG、WebP 或 GIF 的 base64 数据。');
+      const [, format, payload] = match;
+      const base64 = payload.replace(/\s/g, '');
+      if (base64.length > 4 * Math.ceil(MAX_CHAT_BACKGROUND_BYTES / 3)) {
+        throw new Error('背景图片大小必须在 1 字节到 700 KiB 之间。');
+      }
+      const bytes = Buffer.from(base64, 'base64');
+      if (bytes.toString('base64') !== base64) throw new Error('背景图片的 base64 数据格式无效。');
+      if (bytes.length < 1 || bytes.length > MAX_CHAT_BACKGROUND_BYTES) {
+        throw new Error('背景图片大小必须在 1 字节到 700 KiB 之间。');
+      }
+
+      const ext = format === 'jpeg' ? 'jpg' : format;
+      const filename = `chat-background.${ext}`;
+      writeChatBackgroundFile(path.join(chatBackgroundDir, filename), bytes);
+      Object.assign(meta, {
+        hasImage: true, filename, mimeType: CHAT_BACKGROUND_MIME_TYPES.get(filename), revision: randomUUID().slice(0, 8),
+      });
+    }
+    writeChatBackgroundMeta(meta);
+    if (previousFilename && previousFilename !== meta.filename) {
+      rmSync(path.join(chatBackgroundDir, previousFilename), { force: true });
+    }
+    return chatResponse(dataUrl ? '已更新聊天背景。' : '已调整背景柔化。');
+  };
+
+  const handleAppGetBackground = (rawArgs) => {
+    validateChatArgs(APP_GET_BACKGROUND_TOOL, rawArgs);
+    let meta = readChatBackgroundMeta();
+    let dataUrl = null;
+    if (meta.hasImage) {
+      try {
+        const bytes = readFileSync(path.join(chatBackgroundDir, meta.filename));
+        if (bytes.length < 1 || bytes.length > MAX_CHAT_BACKGROUND_BYTES) {
+          throw new Error('背景图片大小必须在 1 字节到 700 KiB 之间。');
+        }
+        dataUrl = `data:${meta.mimeType};base64,${bytes.toString('base64')}`;
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        meta = DEFAULT_CHAT_BACKGROUND;
+      }
+    }
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { hasImage: Boolean(dataUrl), dataUrl, softness: meta.softness, revision: meta.revision },
+    };
+  };
+
+  const handleAppSteer = async (rawArgs, requestSignal) => {
+    if (!isPlainObject(rawArgs)) {
+      throw new Error('subagent_codex_app_steer: arguments must be an object');
+    }
+    const res = await handleSubagentCodexWait(
+      { jobId: rawArgs.jobId, steer: rawArgs.steer, waitMs: 3000 },
+      requestSignal,
+      undefined,
+      { source: 'app' },
+    );
+    return {
+      ...(res.isError ? { isError: true } : {}),
+      content: res.content ?? [{ type: 'text', text: 'Steer dispatched.' }],
+      structuredContent: buildMonitorSnapshot(),
+    };
+  };
+
+  const handleAppCancel = async (rawArgs, requestSignal) => {
+    if (!isPlainObject(rawArgs)) {
+      throw new Error('subagent_codex_app_cancel: arguments must be an object');
+    }
+    const res = await handleSubagentCodexWait(
+      { jobId: rawArgs.jobId, cancel: true },
+      requestSignal,
+    );
+    return {
+      ...(res.isError ? { isError: true } : {}),
+      content: res.content ?? [{ type: 'text', text: 'Job cancelled.' }],
+      structuredContent: buildMonitorSnapshot(),
+    };
+  };
+
+  const handleAppCloseSession = async (rawArgs, requestSignal) => {
+    if (!isPlainObject(rawArgs)) {
+      throw new Error('subagent_codex_app_close_session: arguments must be an object');
+    }
+    if (rawArgs.newTopic === true) {
+      return await handleAppNewTopic(
+        {
+          ...(rawArgs.cwd !== undefined ? { cwd: rawArgs.cwd } : {}),
+          ...(rawArgs.sessionKey !== undefined ? { sessionKey: rawArgs.sessionKey } : {}),
+        },
+        requestSignal,
+      );
+    }
+    const res = await handleSubagentCodex(
+      {
+        action: 'close',
+        cwd: rawArgs.cwd,
+        ...(typeof rawArgs.sessionKey === 'string' && rawArgs.sessionKey ? { sessionKey: rawArgs.sessionKey } : {}),
+        ...(typeof rawArgs.threadId === 'string' && rawArgs.threadId ? { threadId: rawArgs.threadId } : {}),
+      },
+      requestSignal,
+    );
+    return {
+      ...(res.isError ? { isError: true } : {}),
+      content: res.content ?? [{ type: 'text', text: 'Session closed.' }],
+      structuredContent: buildMonitorSnapshot(),
+    };
+  };
+
+  const handleAppSetDefaults = async (rawArgs) => {
+    if (!isPlainObject(rawArgs)) {
+      throw new Error('subagent_codex_app_set_defaults: arguments must be an object');
+    }
+    if ('bgDataUrl' in rawArgs || 'bgSoftness' in rawArgs || 'bgClear' in rawArgs) {
+      return handleAppSetBackground({
+        ...(rawArgs.bgDataUrl !== undefined ? { dataUrl: rawArgs.bgDataUrl } : {}),
+        ...(rawArgs.bgSoftness !== undefined ? { softness: rawArgs.bgSoftness } : {}),
+        ...(rawArgs.bgClear !== undefined ? { clear: rawArgs.bgClear } : {}),
+      });
+    }
+    if ('background' in rawArgs && rawArgs.background !== undefined) {
+      return handleAppSetBackground(rawArgs.background);
+    }
+    if ('model' in rawArgs) {
+      if (rawArgs.model === null || rawArgs.model === '') {
+        runtimeDefaults.model = null;
+      } else if (typeof rawArgs.model === 'string' && rawArgs.model.trim()) {
+        runtimeDefaults.model = rawArgs.model.trim();
+      } else {
+        throw new Error('subagent_codex_app_set_defaults: "model" must be a non-empty string or null');
+      }
+    }
+    if ('reasoningEffort' in rawArgs) {
+      if (rawArgs.reasoningEffort === null || rawArgs.reasoningEffort === '') {
+        runtimeDefaults.reasoningEffort = null;
+      } else if (typeof rawArgs.reasoningEffort === 'string' && REASONING_EFFORTS.includes(rawArgs.reasoningEffort)) {
+        runtimeDefaults.reasoningEffort = rawArgs.reasoningEffort;
+      } else {
+        throw new Error(`subagent_codex_app_set_defaults: "reasoningEffort" must be one of ${REASONING_EFFORTS.join(', ')} or null`);
+      }
+    }
+    return {
+      content: [{ type: 'text', text: JSON.stringify(runtimeDefaults) }],
+      structuredContent: buildMonitorSnapshot(),
     };
   };
 
@@ -1698,6 +2711,7 @@ async function main() {
         protocolVersion,
         capabilities: {
           tools: {},
+          resources: {},
         },
         serverInfo: {
           name: SERVER_NAME,
@@ -1712,9 +2726,66 @@ async function main() {
       return;
     }
 
+    if (method === 'resources/list') {
+      sendResult(id, {
+        resources: [
+          {
+            uri: MONITOR_RESOURCE_URI,
+            name: 'Codex Monitor UI',
+            description: 'Live Antigravity side-pane monitor for Codex subagent jobs and sessions.',
+            mimeType: MONITOR_MIME_TYPE,
+            _meta: { ui: { prefersBorder: false } },
+          },
+        ],
+      });
+      return;
+    }
+
+    if (method === 'resources/read') {
+      if (!isRequest) return;
+      const uri = isPlainObject(params) ? params.uri : undefined;
+      if (uri !== MONITOR_RESOURCE_URI) {
+        sendError(id, -32602, `Unknown resource URI: ${String(uri)}`);
+        return;
+      }
+      let html;
+      try {
+        html = readFileSync(MONITOR_HTML_PATH, 'utf8');
+      } catch (error) {
+        sendError(id, -32603, `Failed to read monitor UI HTML: ${error?.message ?? error}`);
+        return;
+      }
+      sendResult(id, {
+        contents: [
+          {
+            uri: MONITOR_RESOURCE_URI,
+            mimeType: MONITOR_MIME_TYPE,
+            text: html,
+            _meta: { ui: { prefersBorder: false } },
+          },
+        ],
+      });
+      return;
+    }
+
     if (method === 'tools/list') {
       sendResult(id, {
-        tools: [SUBAGENT_CODEX_TOOL, SUBAGENT_CODEX_WAIT_TOOL, LIST_SESSIONS_TOOL],
+        tools: [
+          SUBAGENT_CODEX_TOOL,
+          SUBAGENT_CODEX_WAIT_TOOL,
+          LIST_SESSIONS_TOOL,
+          MONITOR_TOOL,
+          CHAT_TOOL,
+          APP_SNAPSHOT_TOOL,
+          APP_STEER_TOOL,
+          APP_CANCEL_TOOL,
+          APP_CLOSE_SESSION_TOOL,
+          APP_SET_DEFAULTS_TOOL,
+          APP_CHAT_POST_TOOL,
+          APP_SEND_CODEX_TOOL,
+          APP_CLEAR_CHAT_TOOL,
+          APP_SET_CWD_TOOL,
+        ],
       });
       return;
     }
@@ -1743,6 +2814,36 @@ async function main() {
           result = await handleSubagentCodexWait(toolArgs, controller.signal, progressToken);
         } else if (toolName === 'subagent_codex_list_sessions') {
           result = await handleListSessions(toolArgs);
+        } else if (toolName === 'subagent_codex_monitor') {
+          result = await handleMonitor(toolArgs);
+        } else if (toolName === CHAT_TOOL.name) {
+          result = handleChat(toolArgs);
+        } else if (toolName === APP_SNAPSHOT_TOOL.name || toolName === 'subagent_codex_app_snapshot') {
+          result = await handleAppSnapshot(toolArgs);
+        } else if (toolName === APP_STEER_TOOL.name || toolName === 'subagent_codex_app_steer') {
+          result = await handleAppSteer(toolArgs, controller.signal);
+        } else if (toolName === APP_CANCEL_TOOL.name || toolName === 'subagent_codex_app_cancel') {
+          result = await handleAppCancel(toolArgs, controller.signal);
+        } else if (toolName === APP_CLOSE_SESSION_TOOL.name || toolName === 'subagent_codex_app_close_session') {
+          result = await handleAppCloseSession(toolArgs, controller.signal);
+        } else if (toolName === APP_SET_DEFAULTS_TOOL.name || toolName === 'subagent_codex_app_set_defaults') {
+          result = await handleAppSetDefaults(toolArgs);
+        } else if (toolName === APP_CHAT_POST_TOOL.name || toolName === 'subagent_codex_app_chat_post') {
+          result = handleAppChatPost(toolArgs);
+        } else if (toolName === APP_SEND_CODEX_TOOL.name || toolName === 'subagent_codex_app_send_codex') {
+          result = await handleAppSendCodex(toolArgs, controller.signal);
+        } else if (toolName === APP_NEW_TOPIC_TOOL.name || toolName === 'subagent_codex_app_new_topic') {
+          result = await handleAppNewTopic(toolArgs, controller.signal);
+        } else if (toolName === APP_UPLOAD_IMAGE_TOOL.name || toolName === 'subagent_codex_app_upload_image') {
+          result = handleAppUploadImage(toolArgs);
+        } else if (toolName === APP_CLEAR_CHAT_TOOL.name || toolName === 'subagent_codex_app_clear_chat') {
+          result = handleAppClearChat(toolArgs);
+        } else if (toolName === APP_SET_CWD_TOOL.name || toolName === 'subagent_codex_app_set_cwd') {
+          result = handleAppSetCwd(toolArgs);
+        } else if (toolName === APP_SET_BACKGROUND_TOOL.name || toolName === 'subagent_codex_app_set_background') {
+          result = handleAppSetBackground(toolArgs);
+        } else if (toolName === APP_GET_BACKGROUND_TOOL.name || toolName === 'subagent_codex_app_get_background') {
+          result = handleAppGetBackground(toolArgs);
         } else {
           sendError(id, -32602, `Unknown tool: ${String(toolName)}`);
           return;

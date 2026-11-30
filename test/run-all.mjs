@@ -1463,6 +1463,357 @@ await test('16. action: "fork" branching with lastTurnId, source protection unde
   }
 });
 
+await test('9b. Windows native .exe argv resolution & MCP App Monitor resources/tools', async () => {
+  const dir = path.join(TEST_WORK_DIR, 'case9b');
+  mkdirSync(dir, { recursive: true });
+
+  const jsArgv = clientMod.resolveCodexAppServerArgv({ wrapperPath: MOCK_WRAPPER });
+  assert.deepEqual(jsArgv, [process.execPath, path.resolve(MOCK_WRAPPER), 'app-server', '--stdio']);
+
+  if (process.platform === 'win32') {
+    const dummyExe = path.join(dir, 'codex.exe');
+    writeFileSync(dummyExe, '');
+    const exeArgv = clientMod.resolveCodexAppServerArgv({ wrapperPath: dummyExe });
+    assert.deepEqual(exeArgv, [path.resolve(dummyExe), 'app-server', '--stdio']);
+  }
+
+  const srv = startMcpServer({
+    CODEX_WRAPPER_PATH: MOCK_WRAPPER,
+    CODEX_SESSION_STORE_PATH: path.join(dir, 'sessions.json'),
+    MOCK_CODEX_STATE_DIR: path.join(dir, 'mock'),
+  });
+  try {
+    const init = await srv.request('initialize', { protocolVersion: '2024-11-05' });
+    assert.deepEqual(init.capabilities.resources, {});
+    assert.deepEqual(init.capabilities.tools, {});
+
+    const resList = await srv.request('resources/list', {});
+    const monitorRes = resList.resources.find((r) => r.uri === 'ui://codex-subagent/monitor.html');
+    assert.ok(monitorRes, 'monitor resource must be listed');
+    assert.equal(monitorRes.mimeType, 'text/html;profile=mcp-app');
+
+    const resRead = await srv.request('resources/read', { uri: 'ui://codex-subagent/monitor.html' });
+    assert.equal(resRead.contents.length, 1);
+    assert.equal(resRead.contents[0].mimeType, 'text/html;profile=mcp-app');
+    assert.ok(resRead.contents[0].text.includes('<script>'), 'monitor.html must inline bundled script');
+    assert.ok(Buffer.byteLength(resRead.contents[0].text, 'utf8') < 1_048_576, 'monitor.html must stay under 1 MiB');
+
+    const toolsList = await srv.request('tools/list', {});
+    const byName = new Map(toolsList.tools.map((t) => [t.name, t]));
+    const monitorTool = byName.get('subagent_codex_monitor');
+    assert.ok(monitorTool, 'subagent_codex_monitor tool must exist');
+    assert.equal(monitorTool._meta?.ui?.resourceUri, 'ui://codex-subagent/monitor.html');
+    assert.deepEqual(monitorTool._meta?.['com.google.antigravity/ui']?.entrypoints, [
+      { type: 'aux_pane', title: 'Codex 研发群' },
+    ]);
+    assert.deepEqual(monitorTool.inputSchema.properties.cwd, { type: 'string' });
+    const chatTool = byName.get('subagent_codex_chat');
+    assert.ok(chatTool, 'subagent_codex_chat must be registered');
+    assert.deepEqual(chatTool.inputSchema.required, ['message']);
+    assert.notDeepEqual(chatTool._meta?.ui?.visibility, ['app']);
+
+    for (const tool of toolsList.tools) {
+      assert.ok(
+        `mcp_codex-subagent_codex-subagent_${tool.name}`.length <= 64,
+        `Tool name ${tool.name} exceeds Antigravity 64-char prefixed limit`,
+      );
+    }
+
+    for (const appToolName of [
+      'app_snapshot',
+      'app_steer',
+      'app_cancel',
+      'app_close',
+      'app_config',
+      'app_chat_post',
+      'app_send_codex',
+      'app_clear_chat',
+      'app_set_cwd',
+    ]) {
+      const t = byName.get(appToolName);
+      assert.ok(t, `${appToolName} must be registered`);
+      assert.deepEqual(t._meta?.ui?.visibility, ['app']);
+    }
+
+    const monCall = await srv.callTool('subagent_codex_monitor', {});
+    assert.ok(!monCall.isError, toolText(monCall));
+    assert.ok(Array.isArray(monCall.structuredContent?.sessions));
+    assert.ok(Array.isArray(monCall.structuredContent?.activeJobs));
+    assert.ok(Array.isArray(monCall.structuredContent?.recentCompletedJobs));
+    assert.deepEqual(monCall.structuredContent?.chatMessages, []);
+    const withCwd = await srv.callTool('subagent_codex_monitor', { cwd: dir });
+    assert.ok(!withCwd.isError, toolText(withCwd));
+    const defaultChatFile = path.join(dir, 'codex-subagent-chat.json');
+    assert.equal(JSON.parse(readFileSync(defaultChatFile, 'utf8')).defaultCwd, withCwd.structuredContent.defaultCwd);
+
+    const snapCall = await srv.callTool('subagent_codex_app_snapshot', {});
+    assert.ok(!snapCall.isError, toolText(snapCall));
+    assert.ok(Array.isArray(snapCall.structuredContent?.sessions));
+    assert.ok(Array.isArray(snapCall.structuredContent?.activeJobs));
+    assert.ok(Array.isArray(snapCall.structuredContent?.recentCompletedJobs));
+    assert.ok(Array.isArray(snapCall.structuredContent?.availableModels));
+    assert.ok('runtimeDefaults' in snapCall.structuredContent);
+
+    const setDefCall = await srv.callTool('subagent_codex_app_set_defaults', {
+      model: 'gpt-6.2-astra',
+      reasoningEffort: 'ultra',
+    });
+    assert.ok(!setDefCall.isError, toolText(setDefCall));
+    assert.deepEqual(setDefCall.structuredContent?.runtimeDefaults, {
+      model: 'gpt-6.2-astra',
+      reasoningEffort: 'ultra',
+    });
+    assert.equal(setDefCall.structuredContent?.effectiveDefaults?.model, 'gpt-6.2-astra');
+    assert.equal(setDefCall.structuredContent?.effectiveDefaults?.reasoningEffort, 'ultra');
+
+    const resetDefCall = await srv.callTool('subagent_codex_app_set_defaults', {
+      model: null,
+      reasoningEffort: null,
+    });
+    assert.ok(!resetDefCall.isError, toolText(resetDefCall));
+    assert.deepEqual(resetDefCall.structuredContent?.runtimeDefaults, {
+      model: null,
+      reasoningEffort: null,
+    });
+  } finally {
+    await srv.stop();
+  }
+});
+
+await test('9c. Group chat persistence, dispatch, direct send and auto-claim', async () => {
+  const dir = path.join(TEST_WORK_DIR, 'case9c');
+  mkdirSync(dir, { recursive: true });
+  const chatFile = path.join(dir, 'chat', 'history.json');
+  const cwd = path.resolve(dir);
+  const env = {
+    CODEX_WRAPPER_PATH: MOCK_WRAPPER,
+    CODEX_SESSION_STORE_PATH: path.join(dir, 'sessions.json'),
+    CODEX_CHAT_STORE_PATH: chatFile,
+    MOCK_CODEX_STATE_DIR: path.join(dir, 'mock'),
+    CODEX_DEFAULT_WAIT_MS: '15000',
+    CODEX_WARM_IDLE_MS: '0',
+  };
+  const room = 'dev-chat';
+  const backgroundFile = path.join(dir, 'chat-background.png');
+  const backgroundMetaFile = path.join(dir, 'chat-background.json');
+  const backgroundDataUrl = `data:image/png;base64,${PNG_1X1_BASE64}`;
+  const defaultBackground = { hasImage: false, softness: 35, revision: null };
+  let savedBackground;
+  let persisted;
+  const srv = startMcpServer(env);
+
+  const call = async (server, name, args = {}) => {
+    const result = await server.callTool(`subagent_codex_${name}`, args);
+    assert.ok(!result.isError, toolText(result));
+    return result.structuredContent;
+  };
+  const waitForSnapshot = async (predicate) => {
+    const deadline = Date.now() + 8000;
+    do {
+      const snapshot = await call(srv, 'app_snapshot');
+      if (predicate(snapshot)) return snapshot;
+      await new Promise((resolve) => setTimeout(resolve, 75));
+    } while (Date.now() < deadline);
+    assert.fail('Expected group chat state did not arrive before timeout');
+  };
+
+  try {
+    await srv.request('initialize', { protocolVersion: '2024-11-05' });
+    const noCwd = await srv.callTool('subagent_codex_app_send_codex', { text: '没有工作区' });
+    assert.equal(noCwd.isError, true);
+    assert.match(toolText(noCwd), /尚未设置工作区路径/);
+    assert.deepEqual(noCwd.structuredContent.chatMessages, []);
+    assert.deepEqual(noCwd.structuredContent.chatBackground, defaultBackground);
+
+    const withBackground = await call(srv, 'app_set_defaults', { background: { dataUrl: backgroundDataUrl, softness: 60 } });
+    const { revision } = withBackground.chatBackground;
+    assert.match(revision, /^[0-9a-f]{8}$/);
+    savedBackground = { hasImage: true, softness: 60, revision };
+    assert.deepEqual(withBackground.chatBackground, savedBackground);
+    assert.deepEqual((await call(srv, 'app_snapshot')).chatBackground, savedBackground);
+    assert.ok(!JSON.stringify(withBackground).includes(backgroundDataUrl));
+    assert.deepEqual(JSON.parse(readFileSync(backgroundMetaFile, 'utf8')), {
+      version: 1, ...savedBackground, filename: 'chat-background.png', mimeType: 'image/png',
+    });
+    assert.deepEqual(readFileSync(backgroundFile), Buffer.from(PNG_1X1_BASE64, 'base64'));
+
+    for (const dataUrl of [
+      'data:text/plain;base64,aGVsbG8=',
+      'data:image/png;base64,YQ=',
+      `data:image/png;base64,${Buffer.alloc(700 * 1024 + 1).toString('base64')}`,
+    ]) {
+      const rejected = await srv.callTool('subagent_codex_app_set_defaults', { background: { dataUrl } });
+      assert.equal(rejected.isError, true, toolText(rejected));
+    }
+    const softened = await call(srv, 'app_set_defaults', { background: { softness: 42.4 } });
+    assert.deepEqual(softened.chatBackground, { ...savedBackground, softness: 42 });
+    await call(srv, 'app_set_defaults', { background: { softness: 60 } });
+    assert.deepEqual((await call(srv, 'app_snapshot', { includeBackground: true })).chatBackgroundData, { ...savedBackground, dataUrl: backgroundDataUrl });
+
+    const initial = await call(srv, 'chat', { message: '  按接口契约验收。  ', sessionKey: room, kind: 'review', cwd });
+    const [gemini] = initial.chatMessages;
+    assert.deepEqual([gemini.sender, gemini.senderName, gemini.kind, gemini.text, gemini.roomId, gemini.target],
+      ['gemini', '哈基米', 'review', '按接口契约验收。', room, 'all']);
+    assert.deepEqual(JSON.parse(readFileSync(chatFile, 'utf8')), {
+      version: 1, defaultCwd: initial.defaultCwd, messages: initial.chatMessages,
+    });
+    assert.deepEqual(initial.knownWorkspaces, [initial.defaultCwd]);
+
+    const userPost = await call(srv, 'app_chat_post', { text: '可以开始。', sessionKey: room });
+    const user = userPost.chatMessages.at(-1);
+    assert.deepEqual([user.sender, user.senderName, user.target, user.kind, user.roomId], ['user', '你', 'gemini', 'chat', room]);
+
+    const prompt = `\n\n${'实现接口。'.repeat(64)}`;
+    const model = await srv.callTool('subagent_codex', { cwd, sessionKey: room, description: '实现接口', prompt });
+    assert.ok(!model.isError, toolText(model));
+    const dispatched = await call(srv, 'app_snapshot');
+    const [dispatch, modelResult] = dispatched.chatMessages.slice(-2);
+    assert.deepEqual([dispatch.sender, dispatch.target, dispatch.kind, dispatch.roomId], ['gemini', 'codex', 'dispatch', room]);
+    assert.equal(dispatch.text, `「实现接口」\n${prompt.trim().slice(0, 220)}`);
+    assert.equal(dispatch.detail, prompt);
+    assert.deepEqual([modelResult.sender, modelResult.target, modelResult.kind, modelResult.jobId, modelResult.status],
+      ['codex', 'all', 'result', dispatch.jobId, 'completed']);
+    assert.ok(!modelResult.text.includes('[codex-thread'));
+    assert.equal(dispatched.activeJobs.length, 0);
+
+    const text = JSON.stringify({ mode: 'wait_for_steer', maxWaitMs: 7000 });
+    const started = await call(srv, 'app_send_codex', { text, sessionKey: room, description: '直发编码任务', sandbox: 'read-only' });
+    const running = started.activeJobs.find((job) => job.status === 'running' && job.sessionKey === room);
+    assert.ok(running, 'App call must return before the turn completes');
+    const sent = started.chatMessages.at(-1);
+    assert.deepEqual([sent.sender, sent.target, sent.kind, sent.text, sent.sandbox], ['user', 'codex', 'chat', text, 'read-only']);
+    assert.equal(started.chatRooms.find(({ id }) => id === room).running, true);
+
+    await waitForSnapshot((snapshot) => snapshot.activeJobs.some((job) => job.jobId === running.jobId && job.telemetry.turnId));
+    const steered = await srv.callTool('subagent_codex_app_send_codex', { text: '补上边界校验。', sessionKey: room });
+    assert.ok(!steered.isError, toolText(steered));
+    assert.equal(toolText(steered), '已向运行中的啥子龙发送纠偏指令。');
+
+    const completed = await waitForSnapshot((snapshot) =>
+      snapshot.chatMessages.some((message) => message.kind === 'result' && message.jobId === running.jobId));
+    const appResults = completed.chatMessages.filter((message) => message.jobId === running.jobId);
+    assert.equal(appResults.length, 1, 'Direct send must produce exactly one result and no Gemini dispatch');
+    assert.deepEqual([appResults[0].sender, appResults[0].target, appResults[0].status], ['codex', 'user', 'completed']);
+    assert.equal(completed.activeJobs.length, 0, 'The direct job must be auto-claimed');
+    assert.ok(completed.recentCompletedJobs.some((job) => job.jobId === running.jobId));
+    assert.deepEqual(completed.chatRooms.find(({ id }) => id === room), {
+      id: room, label: room, cwd: initial.defaultCwd, count: completed.chatMessages.length, running: false,
+    });
+
+    for (const dataUrl of ['data:text/plain;base64,SGVsbG8=', 'data:image/png;base64,ZA===']) {
+      const rejected = await srv.callTool('subagent_codex_app_upload_image', { dataUrl });
+      assert.equal(rejected.isError, true, toolText(rejected));
+    }
+    const image = await call(srv, 'app_upload_image', {
+      dataUrl: `data:image/png;base64,${PNG_1X1_BASE64}`,
+      filename: 'screenshot.png',
+    });
+    const png = Buffer.from(PNG_1X1_BASE64, 'base64');
+    assert.equal(path.dirname(image.path), path.join(dir, 'chat-images'));
+    assert.equal(path.basename(image.path), image.name);
+    assert.match(image.name, /^\d+-[a-f0-9]{8}\.png$/);
+    assert.equal(image.size, png.length);
+    assert.deepEqual(readFileSync(image.path), png);
+    const empty = await srv.callTool('subagent_codex_app_send_codex', { text: ' ', images: [] });
+    assert.equal(empty.isError, true);
+
+    const group = await call(srv, 'app_send_codex', { text });
+    const groupKey = group.groupSessionKey;
+    const hash = createHash('sha256').update(clientMod.normalizeCwdPath(cwd)).digest('hex').slice(0, 8);
+    assert.equal(groupKey, `group-case9c-${hash}`);
+    const groupJob = group.activeJobs.find((job) => job.sessionKey === groupKey);
+    assert.ok(groupJob);
+    assert.equal(group.chatRooms.some(({ id }) => id === groupKey), false);
+    assert.equal(group.chatRooms.find(({ id }) => id === 'default').running, true);
+    const groupPost = group.chatMessages.at(-1);
+    assert.deepEqual([groupPost.roomId, groupPost.sessionKey, groupPost.images], ['default', groupKey, null]);
+    await waitForSnapshot((snapshot) => snapshot.activeJobs.some((job) => job.jobId === groupJob.jobId && job.telemetry.turnId));
+    const busy = await srv.callTool('subagent_codex_app_close_session', { newTopic: true });
+    assert.equal(busy.isError, true);
+    assert.match(toolText(busy), /啥子龙正在运行中/);
+    assert.equal(busy.structuredContent.chatMessages.at(-1).id, groupPost.id);
+
+    const imagePath = pathGuardMod.validateLocalImages([image.path], cwd)[0];
+    const imageMetadata = [{ name: image.name, path: imagePath }];
+    const groupSteer = await call(srv, 'app_send_codex', { images: [image.path] });
+    const steerPost = groupSteer.chatMessages.find((message) => message.sender === 'user' && message.images);
+    assert.deepEqual([steerPost.roomId, steerPost.sessionKey, steerPost.text, steerPost.images],
+      ['default', groupKey, '', imageMetadata]);
+    const firstTurn = await waitForSnapshot((snapshot) =>
+      snapshot.chatMessages.some((message) => message.kind === 'result' && message.jobId === groupJob.jobId));
+    const firstReply = firstTurn.chatMessages.find((message) => message.jobId === groupJob.jobId);
+    const firstThread = firstTurn.sessions.find((session) => session.sessionKey === groupKey);
+    assert.ok(firstThread, 'The default group thread must be persisted');
+    assert.deepEqual([firstReply.roomId, firstReply.sessionKey, firstReply.status], ['default', groupKey, 'completed']);
+    assert.deepEqual(JSON.parse(firstReply.detail ?? firstReply.text).steeredInputs, [
+      { text: '请查看附带截图。', images: [imagePath] },
+    ]);
+
+    const imageSend = await call(srv, 'app_send_codex', { imageDataUrls: [{ dataUrl: backgroundDataUrl, filename: 'inline.png' }] });
+    const imageJob = imageSend.activeJobs.find((job) => job.sessionKey === groupKey);
+    assert.ok(imageJob);
+    const imagePost = imageSend.chatMessages.at(-1);
+    assert.equal(imagePost.roomId, 'default');
+    assert.equal(imagePost.sessionKey, groupKey);
+    assert.equal(imagePost.text, '');
+    assert.equal(imagePost.images.length, 1);
+    const inlineImagePath = imagePost.images[0].path;
+    const secondTurn = await waitForSnapshot((snapshot) =>
+      snapshot.chatMessages.some((message) => message.kind === 'result' && message.jobId === imageJob.jobId));
+    const secondReply = secondTurn.chatMessages.find((message) => message.jobId === imageJob.jobId);
+    assert.deepEqual([secondReply.roomId, secondReply.sessionKey, secondReply.status], ['default', groupKey, 'completed']);
+    const mockReply = JSON.parse(secondReply.detail ?? secondReply.text);
+    assert.equal(mockReply.threadId, firstThread.threadId);
+    assert.deepEqual(mockReply.images, [inlineImagePath]);
+    const mockMetaPath = path.join(env.MOCK_CODEX_STATE_DIR, `meta-${firstThread.threadId}.json`);
+    assert.equal(JSON.parse(readFileSync(mockMetaPath, 'utf8')).lastResumeParams.threadId, firstThread.threadId);
+    const storedChat = readFileSync(chatFile, 'utf8');
+    assert.ok(!storedChat.includes(PNG_1X1_BASE64));
+    assert.deepEqual(JSON.parse(storedChat).messages.find(({ id }) => id === imagePost.id).images, imagePost.images);
+
+    const reset = await call(srv, 'app_close_session', { newTopic: true });
+    assert.equal(reset.sessions.some((session) => session.sessionKey === groupKey), false);
+    assert.equal(JSON.parse(readFileSync(mockMetaPath, 'utf8')).archived, true);
+    const resetPost = reset.chatMessages.at(-1);
+    assert.deepEqual([resetPost.sender, resetPost.kind, resetPost.roomId, resetPost.text],
+      ['system', 'status', 'default', '已开启新话题，啥子龙将重新开始对话']);
+
+    const allCleared = await call(srv, 'app_clear_chat', {});
+    assert.deepEqual(allCleared.chatMessages, []);
+    assert.equal(allCleared.defaultCwd, initial.defaultCwd);
+    await call(srv, 'app_chat_post', { text: '这条属于会话。', sessionKey: room });
+    await call(srv, 'app_clear_chat', { roomId: room });
+    persisted = await call(srv, 'app_set_cwd', { cwd });
+    assert.equal(persisted.chatMessages.length, 1);
+    assert.equal(persisted.chatMessages[0].sender, 'system');
+  } finally {
+    await srv.stop();
+  }
+
+  const restarted = startMcpServer(env);
+  try {
+    await restarted.request('initialize', { protocolVersion: '2024-11-05' });
+    const reloaded = await call(restarted, 'app_snapshot');
+    assert.deepEqual(reloaded.chatMessages, persisted.chatMessages);
+    assert.equal(reloaded.defaultCwd, persisted.defaultCwd);
+    assert.equal(reloaded.activeJobs.length, 0);
+    assert.deepEqual(reloaded.chatBackground, savedBackground);
+    assert.deepEqual((await call(restarted, 'app_snapshot', { includeBackground: true })).chatBackgroundData, { ...savedBackground, dataUrl: backgroundDataUrl });
+
+    const clearedBackground = await call(restarted, 'app_set_defaults', { background: { clear: true } });
+    assert.deepEqual(clearedBackground.chatBackground, defaultBackground);
+    assert.equal(existsSync(backgroundFile), false);
+    assert.deepEqual((await call(restarted, 'app_snapshot', { includeBackground: true })).chatBackgroundData, { ...defaultBackground, dataUrl: null });
+
+    await call(restarted, 'app_set_defaults', { background: { dataUrl: backgroundDataUrl, softness: 60 } });
+    rmSync(backgroundFile);
+    assert.deepEqual((await call(restarted, 'app_snapshot')).chatBackground, defaultBackground);
+    assert.deepEqual((await call(restarted, 'app_snapshot', { includeBackground: true })).chatBackgroundData, { ...defaultBackground, dataUrl: null });
+  } finally {
+    await restarted.stop();
+  }
+});
+
 if (!UNIT_ONLY) {
   console.log('\n=== Part B: Live @openai/codex Integration Smoke Tests ===');
 } else {

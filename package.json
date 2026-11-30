@@ -24,6 +24,11 @@
   },
   "scripts": {
     "test": "node test/run-all.mjs",
-    "test:unit": "node test/run-all.mjs --unit-only"
+    "test:unit": "node test/run-all.mjs --unit-only",
+    "build:ui": "node scripts/build-ui.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "esbuild": "^0.25.0"
   }
 }

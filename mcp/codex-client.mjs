@@ -332,6 +332,9 @@ export function resolveCodexAppServerArgv({ wrapperPath, codexAnchorPath } = {})
     if (!statSync(resolved).isFile()) {
       throw new Error(`subagent-codex: explicit wrapperPath is not a file: ${resolved}`);
     }
+    if (process.platform === 'win32' && /\.(exe|cmd|bat)$/i.test(resolved)) {
+      return [resolved, 'app-server', '--stdio'];
+    }
     return [process.execPath, resolved, 'app-server', '--stdio'];
   }
 
@@ -413,6 +416,19 @@ export function resolveCodexAppServerArgv({ wrapperPath, codexAnchorPath } = {})
           // Continue to next anchor.
         }
       }
+    }
+  }
+
+  if (!codexPkgJsonPath && process.platform === 'win32') {
+    const nativeCodexExe = process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe')
+      : null;
+    try {
+      if (nativeCodexExe && statSync(nativeCodexExe).isFile()) {
+        return [nativeCodexExe, 'app-server', '--stdio'];
+      }
+    } catch {
+      // Fall through to missing wrapper error.
     }
   }
 

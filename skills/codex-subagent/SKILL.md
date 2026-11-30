@@ -1,70 +1,72 @@
 ---
 name: codex-subagent
-description: Delegate coding, debugging, review, or analysis tasks to an independent Codex subagent via the `subagent_codex` MCP tool over the official Codex app-server protocol, with optional persistent threads (`sessionKey` / `threadId`), sandbox controls (`sandbox` / `permissionMode`), local image inputs (`images`), JSON Schema `outputSchema`, live progress telemetry + turn steering (`steer`), in-place compaction (`action: "compact"`), thread branching (`action: "fork"`), and restart-resilient async job polling (`subagent_codex_wait`). Use when you want an independent second opinion from Codex, parallel deep code analysis, multimodal UI/code inspection, or multi-turn persistent Codex sessions.
+description: Delegate coding, debugging, review, or analysis tasks to an independent Codex subagent via `subagent_codex` over the official Codex app-server protocol with live side-pane monitoring (`subagent_codex_monitor`), Gemini-led architecture specs, direct `workspace-write` implementation (and `read-only` code reviews), short-window checkpoints (`waitMs`), mid-turn steering (`steer`), persistent threads (`sessionKey` / `threadId`), context compaction (`compact`), thread branching (`fork`), and strict Antigravity acceptance verification. Use when outsourcing implementation, refactoring, test writing, or independent code review to Codex without losing visibility or letting Codex drift.
 ---
 
-# Codex Subagent (`subagent_codex`)
+# Transparent Antigravity + Codex Workflow (`codex-subagent`)
 
-This plugin exposes the `codex-subagent` engine (`0.4.0`) to Antigravity through the `codex-subagent` MCP server over the official `@openai/codex` `app-server --stdio` JSON-RPC v2 protocol.
+Antigravity (Gemini) owns architecture, module boundaries, interface contracts, live supervision, and final acceptance.
+Codex (`codex app-server --stdio` via MCP server `codex-subagent_codex-subagent`) executes scoped implementation or review tasks directly with full live telemetry so it is never a black box.
 
-## Available Tools
+## Standard 4-Phase Anti-Drift Workflow
+
+### Phase 0: Open 3-Way Collaboration Group (`subagent_codex_monitor`)
+- Before or alongside delegating any non-trivial Codex task, call `subagent_codex_monitor` (passing `{ cwd }` when known, or `{}`) on `codex-subagent_codex-subagent` so Antigravity opens the **Codex 研发群** side pane (users can also open it anytime from the side pane `+` menu).
+- The side pane is a WeChat-style 3-way group chat (**你 / 哈基米 / 啥子龙**) with room switching, workspace & persistent-session drawer, live running Codex bubbles (plan steps, file diffs `+added -deleted` with click-to-open, collapsible execution details, cancel), direct `@啥子龙` messaging/steering, one-click `@哈基米验收`, and synced **Model & Reasoning Effort** selectors.
+- **Group Chat Sync Discipline**:
+  - `subagent_codex` dispatches, `steer`s, and Codex completion results are automatically recorded in the group chat.
+  - When replying to a `[研发群消息]` from the user or finishing a code review / acceptance check, call `subagent_codex_chat` with a concise summary (`kind: "chat" | "review" | "status"`) so key collaboration milestones stay visible in the group chat without spamming full long-form replies.
+
+### Phase 1: Architecture & Scope Spec (Antigravity)
+1. Inspect the relevant files and baseline `git status --short` in Antigravity first so pre-existing dirty files are not confused with Codex edits.
+2. Design the architecture, exact files Codex may create or modify, target interfaces/signatures, and verification commands directly in Antigravity (do **not** make Codex spend an extra `read-only` turn re-architecting what Gemini already designed).
+3. Dispatch directly with `sandbox: "workspace-write"` (or omit `sandbox` to use defaults) for implementation tasks. Reserve `sandbox: "read-only"` strictly for independent code reviews, audits, or read-only diagnostics.
+4. Leave `model` and `reasoningEffort` unset unless the task specifically requires overriding the user's Codex Monitor selection (or `~/.codex/config.toml` default).
+
+### Phase 2: Short-Window Checkpoints & Mid-Turn Steering (`steer`)
+- Rely on the configured `45000` ms default `waitMs` (or pass `waitMs: 35000..45000`). Do not set `120000+` on interactive edits where early drift could waste work.
+- Whenever `subagent_codex` (or `subagent_codex_wait`) returns `{"status": "running", "jobId": "...", "telemetry": {...}}`:
+  1. Inspect `telemetry` (`phase`, `idleMs`, `currentActivity`, `activeCount`, `recentActivities`, `plan`, `diffSummary`, `tokenUsage`).
+  2. Give the user a concise 1–2 line status update on what Codex is currently doing.
+  3. **Intervene immediately on drift**: if `diffSummary.files`, `plan`, or `recentActivities` shows Codex touching unintended files or drifting off spec, call `subagent_codex_wait` with `jobId` and `steer` (plus optional `images`) to redirect the active turn without losing prior context — or cancel via `cancel: true`.
+  4. Never abandon a running job without resolving or cancelling it.
+
+### Phase 3: Strict Acceptance & Cleanup (Antigravity)
+Never accept Codex's work based solely on its final summary message. Always verify directly:
+1. Inspect `git diff` (or modified files directly if outside git) against the original architecture spec and interface contracts.
+2. Enforce anti-defensive quality rules: remove any unrequested null/type guards, swallowed exceptions, or speculative fallbacks/shims Codex introduced.
+3. Run the relevant tests, typechecks, or build commands yourself in Antigravity and report only directly observed results.
+4. Fix small issues directly in Antigravity rather than burning another Codex round-trip; for large gaps, resume the `sessionKey` with targeted diff feedback.
+5. Check context usage in the `[codex-thread ...]` footer: if `[CONTEXT_WARNING]` appears (`>= 80%`), run `action: "compact"` before continuing. When a persistent session is finished, close it cleanly via `{ action: "close", cwd, sessionKey }`.
+
+## Parallel & Workspace Safety Rules
+- **Never run two `workspace-write` Codex turns in the same working tree simultaneously** (same `sessionKey` returns `CODEX_THREAD_BUSY`; overlapping edits in the same directory collide).
+- Either assign strictly disjoint files sequentially, or isolate concurrent write tasks in separate `git worktree` / Antigravity `Workspace: "share"` directories (`cwd` must match the directory that created a persistent session).
+
+## Available MCP Tools (`ServerName: "codex-subagent_codex-subagent"`)
 
 ### 1. `subagent_codex`
-
-Delegates a self-contained task to `@openai/codex` (`app-server --stdio`) and returns its final response — or, if the run exceeds `waitMs`, keeps Codex running in the background and returns `status: "running"` with a `jobId` and live `telemetry` so Antigravity's MCP call timeout is never hit.
-
-**Required arguments:**
-- `cwd`: Absolute path to an existing directory for the child Codex run (for example, the active workspace root).
-- `description` *(required when `action` is `"run"`; optional when `"close"`, `"compact"`, or `"fork"`)*: Short 3–5 word summary for display.
-- `prompt` *(required when `action` is `"run"`; optional or `""` otherwise)*: Complete task instructions for `"run"`.
-
-**Optional arguments:**
-- `sessionKey`: Task-scoped key matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`. Creates, resumes, compacts, forks, or closes a persistent Codex thread in the same `cwd`.
-- `threadId`: Owned Codex thread UUID returned in `[codex-thread threadId=... resumed=...]` to resume, compact, fork, or close a specific thread.
-- `action`: `"run"` (default), `"compact"` (compress long thread context in-place via `thread/compact/start`), `"fork"` (branch an existing thread into `targetSessionKey` via `thread/fork`), or `"close"` (archive in Codex and unregister).
-- `targetSessionKey` *(required when `action` is `"fork"`)*: New `sessionKey` to bind to the forked persistent thread.
-- `lastTurnId` *(optional when `action` is `"fork"`)*: Inclusive last `turnId` from the source thread to fork through.
-- `model`: Optional model override. On resumed turns without an explicit `model`, the session preserves its previous model; otherwise it falls back to `CODEX_MODEL` (inherits `~/.codex/config.toml` when `CODEX_MODEL` is unset).
-- `permissionMode`: Optional approval/sandbox preset (`"never"`, `"read-only"`, `"approve-for-me"`, or `"dangerously-bypass-approvals-and-sandbox"`). `"read-only"` enforces `{ approvalPolicy: "never", sandbox: "read-only" }` fail-closed.
-- `sandbox`: Optional protocol-level sandbox override (`"read-only"`, `"workspace-write"`, `"danger-full-access"`). Can be changed turn-by-turn on a persistent `sessionKey`. Conflicts with `permissionMode: "read-only"` when set to a non-read-only value.
-- `images`: Optional array of up to 10 local image file paths (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`; `<= 20MB` each; absolute or relative to `cwd`) attached as `localImage` blocks alongside `prompt`.
-- `outputSchema`: Optional JSON Schema object (`<= 64KB`) passed to `turn/start` to constrain Codex's final output (valid only when `action` is `"run"`).
-- `waitMs`: Synchronous wait window in ms before returning `status: "running"` with a `jobId` and `telemetry` (default `120000`, clamped to `1000..150000`).
-- `reasoningEffort`: Optional reasoning effort override (`"low"`, `"medium"`, `"high"`, `"xhigh"`).
+- **Required**: `cwd` (absolute path), plus `description` (3–5 words) and `prompt` when `action` is `"run"`.
+- **Optional**:
+  - `sessionKey` (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`) or `threadId` for persistent multi-turn threads.
+  - `action`: `"run"` (default), `"compact"`, `"fork"` (requires `targetSessionKey`, optional `lastTurnId`), or `"close"`.
+  - `sandbox`: `"read-only"`, `"workspace-write"`, `"danger-full-access"` (can switch turn-by-turn on a `sessionKey`).
+  - `permissionMode`: `"never"`, `"read-only"`, `"approve-for-me"`, `"dangerously-bypass-approvals-and-sandbox"`.
+  - `model`: optional model override; `reasoningEffort`: `"low" | "medium" | "high" | "xhigh"`.
+  - `images`: up to 10 local images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `<= 20MB` each).
+  - `outputSchema`: JSON Schema object (`<= 64KB`, `action: "run"` only).
+  - `waitMs`: synchronous wait window (`1000..150000`, default configured in `mcp_config.json` as `45000`).
 
 ### 2. `subagent_codex_wait`
-
-Continues waiting for, steers mid-turn, or cancels a background Codex job started by `subagent_codex`. Settled unclaimed jobs are also persisted to `data/jobs/<store>-<hash>/<jobId>.json` (30-minute TTL, atomic single-claim) so results can still be recovered across MCP server restarts.
-
-**Arguments:**
-- `jobId` (required): The `jobId` returned when `subagent_codex` or `subagent_codex_wait` returned `status: "running"`.
-- `waitMs` (optional): Max wait window before returning `status: "running"` again with refreshed `telemetry` (default `120000`, clamped to `1000..150000`).
-- `steer` (optional): Steering instruction injected into the currently active turn via `turn/steer` (cannot be combined with `cancel: true`).
-- `images` (optional): Local image paths attached to a `steer` message (only valid when `steer` is provided).
-- `cancel` (optional boolean): Set `true` to abort and clean up the background run.
+- **Required**: `jobId`.
+- **Optional**: `waitMs` (`1000..150000`), `steer` (redirect active turn), `images` (with `steer`), `cancel: true`.
 
 ### 3. `subagent_codex_list_sessions`
+- Takes `{}`. Lists persistent `sessions` and active or disk-persisted unclaimed `activeJobs`.
 
-Takes `{}` and lists both persistent Codex threads (`sessions`, including `used` / `contextWindow`) and any running or unclaimed background jobs (`activeJobs`, including live `telemetry` with `phase`, `plan`, `diffSummary`, `idleMs`, `tokenUsage`, and `persisted: true` receipts recovered from disk).
+### 4. `subagent_codex_monitor`
+- Takes `{}` (or optional `{ cwd }` to pre-select workspace). Opens/updates the **Codex 研发群** side-pane MCP App (`aux_pane`).
 
-## Usage Rules
-
-1. **Handling long Codex runs, live telemetry, & steering (`status: "running"`):**
-   - If `subagent_codex` returns `{"status": "running", "jobId": "...", "telemetry": {...}}`, inspect `telemetry` (`phase`, `idleMs`, `currentActivity`, `activeCount`, `recentActivities`, `plan`, `diffSummary`, `tokenUsage`) to judge progress without guessing. Do **not** abandon active runs; call `subagent_codex_wait` with that `jobId` until it completes.
-   - If telemetry shows the run heading in the wrong direction, call `subagent_codex_wait` with `steer` (and optional `images`) to redirect the active turn without losing prior work.
-   - For fast architectural planning or quick checks, set `reasoningEffort: "medium"` or `"high"` when `"xhigh"` is unnecessary.
-2. **Protocol-level read-only reviews, structured output, & sandbox switching:**
-   - For code reviews, architecture planning, or read-only audits, pass `sandbox: "read-only"` (or `permissionMode: "read-only"`). Add `outputSchema` when you need machine-validated JSON findings/contracts.
-   - When moving from planning to backend implementation on the same `sessionKey`, pass `sandbox: "workspace-write"` (or omit `sandbox` to use CLI defaults), or branch cleanly via `action: "fork"`.
-3. **Monitoring & compacting context window usage:**
-   - Persistent thread replies end with `[codex-thread threadId=... resumed=... tokens=<used>/<window> (<pct>%)]` when Codex reports token telemetry.
-   - If `[CONTEXT_WARNING]` appears (`>= 80%` context utilization), run `action: "compact"` on that `sessionKey` (or close and open a fresh `sessionKey`) before hitting `contextWindowExceeded`.
-4. **Ephemeral vs. Persistent & crash recovery:**
-   - Omit both `sessionKey` and `threadId` for one-off tasks; Codex runs an ephemeral thread that leaves no registry entry.
-   - Do not send concurrent `run` requests for the same `sessionKey` or `threadId` (`CODEX_THREAD_BUSY`).
-   - Interrupted `uncertain` threads are reconciled read-only via `thread/read` + rollout checks on startup and on-demand during `acquire()` / `acquireFork()`.
-5. **Matching `cwd` & closing finished threads:**
-   - Resuming, compacting, forking, or closing a persistent session requires the same `cwd` that originally created it (`CODEX_THREAD_CWD_MISMATCH` otherwise).
-   - When finished, call `subagent_codex` with `{ action: "close", cwd, sessionKey }` (or `threadId`).
-6. **Tool discovery:**
-   - Antigravity registers the plugin's MCP server as `codex-subagent_codex-subagent`. Call `subagent_codex`, `subagent_codex_wait`, or `subagent_codex_list_sessions` via `call_mcp_tool` on `ServerName: "codex-subagent_codex-subagent"`.
+### 5. `subagent_codex_chat`
+- **Required**: `message` (concise text from 哈基米 / Gemini).
+- **Optional**: `kind` (`"chat" | "review" | "status"`), `target` (`"user" | "codex" | "all"`), `sessionKey`, `cwd`. Posts a concise architecture update, review verdict, or reply directly into the 3-way collaboration group chat.
