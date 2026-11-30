@@ -1,106 +1,153 @@
 <p align="center">
-  <img src="./assets/logo.png" alt="Antigravity Codex Subagent Logo" width="128" />
+  <img src="./ui/assets/codex.jpg" alt="Geminix Logo" width="128" />
 </p>
 
-# Antigravity Codex Subagent (`v0.4.0`)
+# Geminix — 反重力「哈基米 × 啥子龙」三方研发群插件
 
-**English** | [简体中文](./README.zh-CN.md)
+基于 **Google Antigravity** 与 **MCP Apps** 打造的微信式三方协作群聊插件，把 **你（开发者）**、**哈基米（Antigravity / Gemini）** 和 **啥子龙（OpenAI Codex）** 拉进同一个侧边栏研发群：架构讨论、派发编码、实时看进度与 Diff、运行中纠偏、一键验收，全都像在群里聊天一样完成。
 
-Standalone Node.js stdio MCP server plugin for **Antigravity** that delegates tasks to an independent OpenAI Codex subagent over the official `@openai/codex` `app-server --stdio` JSON-RPC v2 protocol.
+## 界面预览
 
-Supports persistent multi-turn threads (`sessionKey` / `threadId`), protocol-level sandbox switching (`read-only` / `workspace-write` / `danger-full-access`), multimodal local image inputs, JSON Schema `outputSchema`, live progress & streaming telemetry, MCP `notifications/progress`, mid-turn steering (`steer`), in-place context compaction (`compact`), thread branching (`fork`), crash/restart recovery, and an opt-in warm worker pool.
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./assets/preview-chat.png" alt="Geminix 三方研发群聊与实时施工界面" width="360" /><br />
+      <sub><b>三方群聊 · 实时进度 / Diff / 红温彩蛋 / 引用回复</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./assets/preview-features.png" alt="Geminix 抽屉设置与斜杠快捷指令菜单" width="360" /><br />
+      <sub><b>抽屉设置（壁纸 / 成员头像 / 持久会话）· <code>/</code> 快捷指令</b></sub>
+    </td>
+  </tr>
+</table>
 
-## Prerequisites
+---
+
+## 核心特性
+
+### 1. 微信式三方研发群（侧边栏 MCP App）
+- **三方同屏协作**：直接通过 `subagent_codex_monitor` 在 Antigravity 右侧边栏打开 **「Codex 研发群」**。
+  - **默认 `@哈基米`**：不带 `@` 直接发消息默认唤醒 Antigravity 主对话，哈基米的回复自动同步回群里。
+  - **直连 `@啥子龙`**：切换收件人或单击头像直接给 Codex 派单、多轮追问；任务运行中发消息会自动转为 **中途纠偏（`steer`）**。
+- **房间切换与连续记忆**：按工作区自动维护默认群聊会话记忆，支持在顶部切换「全部消息 / 默认群聊 / 独立持久会话」，抽屉内一键 **新开话题** 重置上下文。
+- **模型 & 推理强度实时联动**：底部快捷下拉框实时切换后续 Codex 任务的默认模型与推理强度，未覆盖时自动跟随 `~/.codex/config.toml`。
+
+### 2. 透明施工过程与验收闭环
+- **实时施工气泡**：啥子龙干活不再是黑盒——群聊内实时展示当前阶段（思考/写代码/执行命令）、耗时、**实时进度播报（`liveNotes`）**、执行计划步骤（`plan`）、实时变更文件及 `+新增 -删除` 行数，点击文件路径可直接在 Antigravity 侧边栏打开查看。
+- **一键 `@哈基米验收`**：任务完成且产生文件变更时，气泡底部自动提供 `@哈基米验收` 按钮，唤醒哈基米审 Diff、跑测试并把结论发回群里。
+- **隐私边界隔离**：实时进度仅展示在本地侧边栏 UI，严格不向主模型遥测返回泄漏内部 commentary。
+
+### 3. 高效实用工具
+- **微信式引用回复 + 悬停复制**：鼠标悬停任意消息气泡即可一键 **引用** 或 **复制**；引用预览条支持点击 `×` 或按 `Esc` 取消，发送时自动将引用上下文透传给哈基米或啥子龙。
+- **群内 `/` 快捷指令菜单**：输入 `/` 唤起键盘方向键可选菜单，内置 `/验收`、`/审查diff`、`/跑测试`、`/总结改动`、`/新话题`。
+- **截图粘贴与上传**：支持 `Ctrl+V` 直接粘贴剪贴板截图或点击图片按钮选择本地图片（单次最多 4 张），自动切换为 `@啥子龙` 并作为多模态 `localImage` 发送。
+- **安全 Markdown 渲染**：内置零依赖 XSS 安全渲染器，支持代码块语言标识与一键复制、`@哈基米` / `@啥子龙` 高亮。
+
+### 4. 个性化与趣味彩蛋（纯本地交互，零 Token 消耗）
+- **自定义聊天背景**：抽屉内上传本地图片作为群聊壁纸（前端自动多档压缩至 `<= 600 KiB`），支持拖动 **背景柔化（模糊 + 遮罩）** 滑块实时预览并持久化。
+- **成员头像热换**：内置三方默认头像，抽屉内随时点击任意角色头像裁剪替换（`144×144`）或一键恢复默认。
+- **鞭策啥子龙 +「🔥 红温中」状态**：点击运行中气泡的 **鞭策** 按钮或双击啥子龙头像，触发 Web Audio 甩鞭音效、头像震动与连击飘字；短时间连抽（`>= 6` 连击）或单次任务耗时 `>= 120s` 时触发 **红温状态**（头像泛红发光 + `🔥 红温中` 徽章）。
+- **双击哈基米「摸猫耳 / 投喂」**：双击哈基米头像触发柔和双音音效、Q 弹回弹动画与随机飘字（`✨` / `🐟`）。
+
+### 5. 底层稳健性与 Windows 原生兼容
+- **Windows 原生 Codex 自动探测**：自动识别 Windows 原生安装的 OpenAI Codex 客户端二进制（`codex.exe`）与全局 `@openai/codex` npm 包，开箱即用，无需手动配置绝对路径。
+- **完整保留协议级能力**：支持持久多轮会话（`sessionKey` / `threadId`）、协议级沙箱切换（`read-only` / `workspace-write` / `danger-full-access`）、上下文压缩（`compact`）、会话分叉（`fork`）、崩溃重启恢复（`uncertain` 核对）与温池保活（Warm Worker Pool）。
+
+---
+
+## 前置要求
 
 - **Node.js** `>= 20.0.0`
-- **Codex CLI (`@openai/codex`)** installed globally or locally inside this plugin directory:
-  ```bash
-  npm install -g @openai/codex
-  ```
-- **Codex Authentication**: run `codex login` (or configure `OPENAI_API_KEY` / `~/.codex/config.toml`).
+- 本机已安装 **OpenAI Codex CLI**（任选其一）：
+  - 全局安装 npm 包：`npm install -g @openai/codex`
+  - 或已安装 Windows 原生 OpenAI Codex 客户端（插件会自动探测内置 `codex.exe`）
+- **Codex 登录认证**：已执行 `codex login`，或配置了 `OPENAI_API_KEY` / `~/.codex/config.toml`。
 
-## Installation (Antigravity)
+---
 
-1. Clone this repository into Antigravity's plugins directory as `codex-subagent`:
-   - **macOS / Linux**:
-     ```bash
-     git clone https://github.com/Kiraliang954321/antigravity-codex-subagent.git ~/.gemini/config/plugins/codex-subagent
-     ```
-   - **Windows (PowerShell)**:
+## 安装与使用（Antigravity）
+
+1. 将本仓库克隆到 Antigravity 插件目录，并保持目录名为 `codex-subagent`：
+   - **Windows（PowerShell）**：
      ```powershell
-     git clone https://github.com/Kiraliang954321/antigravity-codex-subagent.git "$env:USERPROFILE\.gemini\config\plugins\codex-subagent"
+     git clone https://github.com/sunflower224234/Geminix.git "$env:USERPROFILE\.gemini\config\plugins\codex-subagent"
      ```
-2. *(Optional)* Customize `mcp_config.json` if you want to override `CODEX_MODEL`, `CODEX_WARM_IDLE_MS`, `CODEX_WRAPPER_PATH`, or forward proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`).
-3. Reload plugins in Antigravity so the `codex-subagent` MCP server and its bundled `skills/codex-subagent/SKILL.md` are registered.
+   - **macOS / Linux**：
+     ```bash
+     git clone https://github.com/sunflower224234/Geminix.git ~/.gemini/config/plugins/codex-subagent
+     ```
+2. *（可选）* 编辑 `mcp_config.json` 调整默认等待窗口（`CODEX_DEFAULT_WAIT_MS`，默认 `45000`）、温池空闲时间（`CODEX_WARM_IDLE_MS`，默认 `180000`）或代理环境变量（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`）。
+3. 在 Antigravity 中重载插件 / 刷新 MCP 服务，即可启用 `codex-subagent` 服务与配套技能 `skills/codex-subagent/SKILL.md`。
+4. 在对话中让哈基米打开 **Codex 研发群**（调用 `subagent_codex_monitor`），或直接从 Antigravity 侧边栏入口打开即可开始群聊协作。
 
-## Provided MCP Tools
+---
 
-- `subagent_codex`: Delegate a coding, review, or analysis task to an independent Codex subagent via `@openai/codex app-server --stdio`. Supports:
-  - **Ephemeral or persistent multi-turn threads** (`sessionKey` / `threadId`) with `excludeTurns: true` resume optimization.
-  - **Protocol-level sandbox & permission switching** via `sandbox` (`"read-only"`, `"workspace-write"`, `"danger-full-access"`) and `permissionMode` (`"never"`, `"read-only"`, `"approve-for-me"`, `"dangerously-bypass-approvals-and-sandbox"`), with fail-closed `read-only` enforcement.
-  - **Multimodal local image inputs** via `images` (`localImage` blocks validated upfront up to 10 images / 20MB each before acquiring a lease).
-  - **Structured output constraints** via JSON Schema `outputSchema` (`action: "run"`).
-  - **Context window usage footer** (`[codex-thread threadId=... resumed=... tokens=<used>/<window> (<pct>%)]`) with automatic `[CONTEXT_WARNING]` at `>= 80%` utilization.
-  - **Thread lifecycle operations**: in-place compaction (`action: "compact"`), thread branching (`action: "fork"` with `targetSessionKey` and optional `lastTurnId`), and archiving (`action: "close"`).
-- `subagent_codex_wait`: Continue waiting for, steer (`steer` + optional `images`), or cancel a background Codex job when `subagent_codex` returns `status: "running"` with a `jobId` and live `telemetry` (`turnId`, `phase`, `lastActivityAt`, monotonic `idleMs`, `currentActivity`, `activeCount`, 5-item `recentActivities` ring buffer, `plan`, `diffSummary`, `tokenUsage`). Unclaimed settled job receipts are atomically persisted to an isolated per-store directory (`data/jobs/<store>-<hash>/<jobId>.json`, 30-minute TTL) so results survive MCP server restarts. Also emits throttled MCP `notifications/progress` when `_meta.progressToken` is supplied.
-- `subagent_codex_list_sessions`: Inspect persistent Codex threads (`sessions`, including `used` and `contextWindow`) and active or unclaimed background jobs (`activeJobs`, including live telemetry and disk-persisted unclaimed receipts).
+## 提供的 MCP 工具
 
-## Configuration (`mcp_config.json` `env`)
+### 模型侧核心工具（5 个）
+- `subagent_codex`：向独立 Codex 子代理派发任务，支持持久会话（`sessionKey` / `threadId`）、沙箱与权限预设、本地图片输入（`images`）、JSON Schema `outputSchema`，以及 `compact` / `fork` / `close` 生命周期操作。
+- `subagent_codex_wait`：轮询后台任务实时遥测、运行中纠偏（`steer` + 可选 `images`）或取消任务；支持跨 MCP 重启认领磁盘回执与 MCP `notifications/progress`。
+- `subagent_codex_list_sessions`：查看所有持久化会话（含上下文窗口占用）及运行中/待认领任务。
+- `subagent_codex_monitor`：打开或同步 **Codex 研发群** MCP App 侧边栏视图（支持传入可选 `{ cwd }` 预选工作区）。
+- `subagent_codex_chat`：由哈基米向研发群发送协作消息、进度播报或代码验收结论（`kind: "chat" | "review" | "status"`）。
 
-| Variable | Default | Description |
+### 侧边栏 App 专用工具（9 个，均严格符合 `<= 64` 字符前缀上限）
+- `app_snapshot`、`app_config`、`app_close`、`app_steer`、`app_cancel`、`app_chat_post`、`app_send_codex`、`app_clear_chat`、`app_set_cwd` — 支撑侧边栏群聊的实时拉取、直发 Codex、模型/背景/头像配置持久化与房间管理。
+
+---
+
+## 常用环境变量（`mcp_config.json`）
+
+| 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `CODEX_MODEL` | unset (inherits `~/.codex/config.toml`) | Optional default Codex model for new sessions (resumed turns preserve their prior session model unless overridden per call). |
-| `CODEX_REASONING_EFFORT` | unset (inherits `~/.codex/config.toml`) | Optional default reasoning effort (`low`, `medium`, `high`, `xhigh`). |
-| `CODEX_DEFAULT_WAIT_MS` | `120000` | Default synchronous wait window in ms before returning `status: "running"` (`1000..150000`). |
-| `CODEX_PERMISSION_MODE` | `never` | Default approval/sandbox preset (`never`, `read-only`, `approve-for-me`, `dangerously-bypass-approvals-and-sandbox`). |
-| `CODEX_SANDBOX` | unset | Optional default sandbox override (`read-only`, `workspace-write`, `danger-full-access`). |
-| `CODEX_WARM_IDLE_MS` | `0` in code (`180000` in default `mcp_config.json`) | Opt-in warm `app-server` worker idle TTL in ms. When `0`, each turn spawns a fresh process. When `> 0`, consecutive persistent turns with matching `(cwd, permissionMode, sandbox, model, config)` reuse the initialized worker and evict cleanly on config change, idle timeout, compact/fork, close, or shutdown. |
-| `CODEX_EOF_GRACE_MS` | `6000` | Grace period waiting for clean child exit after closing stdin. |
-| `CODEX_DISPOSE_GRACE_MS` | `3000` | Bounded grace period waiting after subprocess termination. |
-| `CODEX_REQUEST_TIMEOUT_MS` | `30000` | Per-RPC request timeout in ms (inside `codex-wire.mjs`). |
-| `CODEX_TURN_TIMEOUT_MS` | unset | Optional per-turn timeout in ms. |
-| `CODEX_SESSION_TTL_MS` | `604800000` (7 days) | Idle persistent session expiration TTL. |
-| `CODEX_MAX_SESSIONS` | `200` | Maximum tracked persistent sessions before LRU archiving. |
-| `CODEX_SESSION_STORE_PATH` | `<plugin>/data/codex-subagent-sessions.json` | Isolated session registry path (`jobs/` sibling directory stores unclaimed settled job receipts). Keep separate from other harnesses sharing the same filename pattern to avoid `.lock` contention. |
-| `CODEX_WRAPPER_PATH` | auto-resolved | Optional explicit path to `@openai/codex/bin/codex.js` (auto-resolves from local `node_modules`, standard global npm directories, or optional DSH profile). |
-| `CODEX_ANCHOR_PATH` | unset | Optional directory anchor searched when resolving `@openai/codex`. |
-| `CODEX_HOME` | unset | Optional Codex home directory override. |
-| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | unset (inherits environment) | Optional proxy settings forwarded to the spawned `codex app-server` child. |
+| `CODEX_MODEL` | 未设置（跟随 `~/.codex/config.toml`） | 新建会话的默认 Codex 模型（也可在群聊底部实时切换） |
+| `CODEX_REASONING_EFFORT` | 未设置（跟随 `~/.codex/config.toml`） | 默认推理强度（`low` / `medium` / `high` / `xhigh` 等） |
+| `CODEX_DEFAULT_WAIT_MS` | `45000`（`mcp_config.json`） | 返回 `status: "running"` 前的同步等待窗口（毫秒，范围 `1000..150000`） |
+| `CODEX_PERMISSION_MODE` | `never` | 默认审批预设（`never` / `read-only` / `approve-for-me` / `dangerously-bypass-approvals-and-sandbox`） |
+| `CODEX_SANDBOX` | 未设置 | 可选默认沙箱（`read-only` / `workspace-write` / `danger-full-access`） |
+| `CODEX_WARM_IDLE_MS` | `180000`（`mcp_config.json`） | `app-server` 温池保活时长（毫秒，设为 `0` 则每轮冷启动） |
+| `CODEX_WRAPPER_PATH` | 自动探测 | 可选手动指定 `codex` 可执行文件或 `codex.js` 路径 |
+| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | 继承宿主环境 | 透传给 `codex app-server` 子进程的代理设置 |
 
-## Architecture
+---
 
-- `mcp/server.mjs`: MCP stdio JSON-RPC server, tool schemas, job lifecycle, telemetry aggregation, and warm worker coordination.
-- `mcp/codex-wire.mjs`: `@openai/codex app-server --stdio` JSON-RPC v2 framing, activity/delta heartbeats, plan/diff coalescing, and turn/thread RPC methods.
-- `mcp/codex-client.mjs`: Subprocess lifecycle, `@openai/codex` binary resolution, thread config assertions, rollout JSONL validation, warm worker pool, `compact`, and `fork`.
-- `mcp/session-store.mjs`: Persistent session registry with exclusive `.lock` fencing, uncertain reconciliation coordination, and atomic fork/lease transactions.
-- `mcp/disk-job-store.mjs`: Per-store isolated disk job receipts and atomic single-claim recovery across MCP restarts.
-- `mcp/local-path-guard.mjs`: Path/reparse/UNC/device/network-drive guards and multimodal `localImage` validation.
-- `mcp/subprocess-adapter.mjs`: Cross-platform subprocess spawn/drain/tree-termination adapter (`taskkill /T /F` on Windows).
+## 开发与测试
 
-## Testing
-
-Run offline unit, protocol, concurrency, and mock-MCP tests (no network or Codex login required):
+仓库已预构建 `ui/monitor.html`，普通用户克隆即用。若需二次开发修改 UI 或服务端逻辑：
 
 ```bash
+# 安装构建依赖（esbuild / @modelcontextprotocol/ext-apps）
+npm install
+
+# 重新打包侧边栏单文件 MCP App UI（ui/monitor.html，体积上限 < 1 MiB）
+npm run build:ui
+
+# 运行 16 项离线单元测试、协议并发与 MCP App 回归测试（无需联网）
 npm run test:unit
-```
 
-Run the full automated suite (includes live `@openai/codex` E2E tests — requires an authenticated `@openai/codex` installation and network access):
-
-```bash
+# 运行完整自动化测试（含真实 Codex E2E，需要本机已登录 Codex）
 npm test
 ```
 
-## Resilience & Safety
+---
 
-- **Registry Isolation**: Keeps its own registry at `data/codex-subagent-sessions.json` (and unclaimed job receipts under `data/jobs/`) with an exclusive `.lock` file so concurrent harnesses never collide.
-- **Uncertain Thread Reconciliation**: Interrupted threads left in `state: "uncertain"` after a crash or restart are probed read-only via `thread/read` + rollout JSONL validation (non-blocking background startup sweep with a 15-second budget, plus on-demand recovery in `acquire()` / `acquireFork()`), restoring intact threads to `ready`, cleaning archived/missing entries, and preserving `uncertain` on corrupt rollouts, `systemError`, or transient timeouts.
-- **Windows Process-Tree Teardown & Local-Path Guard**: Subprocess termination executes `taskkill /pid <pid> /T /F` and waits for process-tree exit before allowing archive or worker replacement. Windows drive-type checks use `fsutil fsinfo drivetype` with PowerShell `[System.IO.DriveInfo]` fallback, rejecting UNC, device namespaces (`\\?\`, `\\.\`), mapped network drives, and remote reparse points before touching target paths.
+## 与上游仓库的主要差异
 
-## Acknowledgements
+本项目的底层 `@openai/codex app-server` JSON-RPC 协议引擎与会话存储基于 [`Kiraliang954321/antigravity-codex-subagent`](https://github.com/Kiraliang954321/antigravity-codex-subagent) 演进而来，在此基础上进行了大幅扩展（17 个文件改动，新增约 5,000 行前后端源码与测试），将其从**纯无界面子代理工具**升级为**可视化三方研发群协作插件**：
 
-Portions of the `@openai/codex` `app-server` protocol client lifecycle and subprocess drain design were inspired by [`@deepseek-ai/dsh-subagent-codex`](https://github.com/deepseek-ai/deepseek-harness) (MIT License).
+| 维度 | 上游 `antigravity-codex-subagent` | Geminix（本仓库） |
+| :--- | :--- | :--- |
+| **交互形态** | 无界面 MCP 工具，仅在主对话中通过工具调用交互 | 内置微信式三方协作群聊 MCP App（`ui/monitor.html` + `esbuild` 打包链） |
+| **MCP 工具体系** | 3 个基础工具（`subagent_codex` / `wait` / `list_sessions`） | 扩展至 14 个工具（新增 `monitor`、`chat` 与 9 个 `app_*` 侧边栏交互工具，含 `<= 64` 字符前缀校验） |
+| **消息与进度可视化** | 仅向模型返回 JSON 遥测摘要 | 持久化群聊记录（`mcp/chat-store.mjs`）、实时进度列表 `liveNotes`、可点击文件 Diff 卡片、一键 `@哈基米验收` |
+| **实用效率体验** | 无 UI 输入能力 | 微信式引用回复（含 `Esc` 取消）、悬停复制、`/` 快捷指令菜单、`Ctrl+V` 贴图发给 Codex、XSS 安全 Markdown + 代码复制 |
+| **个性化与彩蛋** | 无 | 自定义聊天背景 + 实时柔化滑块、抽屉热换三方头像、鞭策啥子龙 +「🔥 红温中」状态、双击哈基米摸猫耳/投喂 |
+| **Windows 兼容性** | 依赖 npm `@openai/codex` 路径解析 | 新增 Windows 原生 Codex 客户端 `codex.exe` 自动探测，移除本机硬编码路径 |
+| **协作规范与测试** | 14 项基础协议测试 | 升级 4 阶段防跑偏三方协作 `SKILL.md`，扩充至 **16 项自动化单测**（新增 MCP App、群聊、引用、头像与隐私边界覆盖） |
 
-## License
+---
 
-[MIT](./LICENSE)
+## 致谢与开源协议
+
+- 底层 `@openai/codex` `app-server` 协议客户端、持久会话注册表与进程树安全回收基座基于 [`Kiraliang954321/antigravity-codex-subagent`](https://github.com/Kiraliang954321/antigravity-codex-subagent)（MIT License），其部分客户端生命周期设计参考了 [`@deepseek-ai/dsh-subagent-codex`](https://github.com/deepseek-ai/deepseek-harness)（MIT License）。
+- 本项目继续采用 [MIT License](./LICENSE) 开源。
