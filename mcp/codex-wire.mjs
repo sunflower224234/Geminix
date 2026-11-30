@@ -730,7 +730,10 @@ export function createCodexWire({
       if (item.phase === 'final_answer') lastFinalAnswer = item.text;
       else if (item.phase === 'partial_answer') lastPartialAnswer = item.text;
       else if (item.phase === null || item.phase === undefined) lastUnphasedAnswer = item.text;
-      else if (item.phase !== 'commentary') {
+      else if (item.phase === 'commentary') {
+        const text = item.text.trim();
+        if (text) emitDiagnostic({ type: 'commentary', turnId: activeTurnId ?? null, text: text.slice(0, 240) });
+      } else {
         throw new Error(`subagent-codex: app-server returned an unknown agent message phase ${JSON.stringify(item.phase)}`);
       }
       return;

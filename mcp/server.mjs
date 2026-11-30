@@ -64,6 +64,9 @@ const MONITOR_RESOURCE_URI = 'ui://codex-subagent/monitor.html';
 const MONITOR_MIME_TYPE = 'text/html;profile=mcp-app';
 const MONITOR_HTML_PATH = path.join(pluginRoot, 'ui', 'monitor.html');
 const MAX_CHAT_BACKGROUND_BYTES = 700 * 1024;
+const MAX_CHAT_AVATAR_BYTES = 200 * 1024;
+const CHAT_AVATAR_ROLES = ['gemini', 'codex', 'user'];
+const CHAT_AVATAR_FORMAT = /^(png|jpeg|jpg|webp|gif)$/;
 const DEFAULT_CHAT_BACKGROUND = Object.freeze({
   version: 1, hasImage: false, filename: null, mimeType: null, softness: 35, revision: null,
 });
@@ -247,12 +250,13 @@ const MONITOR_TOOL = Object.freeze({
 
 const APP_SNAPSHOT_TOOL = Object.freeze({
   name: 'app_snapshot',
-  description: 'App-only: fetch the current Codex Monitor snapshot (optionally including saved background image data).',
+  description: 'App-only: fetch the current Codex Monitor snapshot (optionally including saved background or avatar images).',
   inputSchema: {
     type: 'object',
     additionalProperties: false,
     properties: {
       includeBackground: { type: 'boolean' },
+      includeAvatars: { type: 'boolean' },
     },
   },
   _meta: {
@@ -313,7 +317,7 @@ const APP_CLOSE_SESSION_TOOL = Object.freeze({
 
 const APP_SET_DEFAULTS_TOOL = Object.freeze({
   name: 'app_config',
-  description: 'App-only: update default Codex model, reasoningEffort, or group chat background settings.',
+  description: 'App-only: update default Codex model, reasoningEffort, or group chat background and avatars.',
   inputSchema: {
     type: 'object',
     additionalProperties: false,
@@ -323,6 +327,9 @@ const APP_SET_DEFAULTS_TOOL = Object.freeze({
       bgDataUrl: { type: 'string' },
       bgSoftness: { type: 'number' },
       bgClear: { type: 'boolean' },
+      avatarRole: { type: 'string' },
+      avatarDataUrl: { type: 'string' },
+      avatarClear: { type: 'boolean' },
     },
   },
   _meta: {
@@ -358,6 +365,8 @@ function appChatTool(name, description, properties, required = []) {
 
 const APP_CHAT_POST_TOOL = appChatTool('chat_post', 'Post a user message to the Codex group chat.', {
   text: { type: 'string', minLength: 1 },
+  quoteSender: { type: 'string' },
+  quoteText: { type: 'string' },
   target: { type: 'string', enum: ['gemini', 'codex', 'all'], default: 'gemini' },
   sessionKey: { type: 'string' },
   cwd: { type: 'string' },
@@ -365,6 +374,8 @@ const APP_CHAT_POST_TOOL = appChatTool('chat_post', 'Post a user message to the 
 
 const APP_SEND_CODEX_TOOL = appChatTool('send_codex', 'Send a user message (with optional local images or base64 screenshots) to Codex or steer its active turn.', {
   text: { type: 'string' },
+  quoteSender: { type: 'string' },
+  quoteText: { type: 'string' },
   images: { type: 'array', items: { type: 'string' } },
   imageDataUrls: {
     type: 'array',
@@ -404,7 +415,7 @@ const APP_SET_CWD_TOOL = appChatTool('set_cwd', 'Set the default workspace of th
 
 const APP_SET_BACKGROUND_TOOL = appChatTool('set_background', 'Set or clear the group chat background and adjust its softness.', {
   dataUrl: { type: 'string', minLength: 1 },
-  softness: { type: 'number', minimum: 0, maximum: 100 },
+  softness: { type: 'number' },
   clear: { type: 'boolean' },
 });
 
@@ -428,6 +439,16 @@ function validateChatArgs(tool, args) {
     if (!args[key]?.trim()) throw new Error(`${tool.name}: "${key}" must be a non-empty string`);
   }
   return args;
+}
+
+function chatQuote(args) {
+  return args.quoteSender && args.quoteText
+    ? { senderName: args.quoteSender.trim().slice(0, 32), text: args.quoteText.trim().slice(0, 200) }
+    : null;
+}
+
+function mapChatAvatars(avatars, mapAvatar) {
+  return Object.fromEntries(CHAT_AVATAR_ROLES.map((role) => [role, mapAvatar(avatars[role], role)]));
 }
 
 function readCodexTomlDefaults(codexHome) {
@@ -1095,6 +1116,13 @@ function phaseFromActivityKind(kind) {
   }
 }
 
+function pushLiveNote(job, text) {
+  const note = text.trim().slice(0, 180);
+  if (!note || job.liveNotes.at(-1) === note) return;
+  job.liveNotes.push(note);
+  if (job.liveNotes.length > 4) job.liveNotes.shift();
+}
+
 function recordJobTelemetry(job, event) {
   if (!isPlainObject(event) || typeof event.type !== 'string') return;
   const nowIso = new Date().toISOString();
@@ -1129,6 +1157,15 @@ function recordJobTelemetry(job, event) {
     return;
   }
 
+  if (event.type === 'commentary') {
+    if (job.turnId && event.turnId && event.turnId !== job.turnId) return;
+    pushLiveNote(job, event.text);
+    job.lastActivityMonoMs = performance.now();
+    job.lastActivityAt = nowIso;
+    notifyJobProgressListeners(job, 'commentary updated');
+    return;
+  }
+
   if (event.type === 'planUpdated') {
     if (job.turnId && event.turnId && event.turnId !== job.turnId) return;
     job.plan = {
@@ -1148,6 +1185,15 @@ function recordJobTelemetry(job, event) {
     const files = Array.isArray(event.files) ? event.files.map((f) => String(f)) : [];
     const filesChangedCount = typeof event.filesChangedCount === 'number' ? event.filesChangedCount : files.length;
     job.diffSummary = { filesChangedCount, files };
+    const newFiles = [];
+    for (const file of files) {
+      if (job._seenDiffFiles.has(file)) continue;
+      job._seenDiffFiles.add(file);
+      newFiles.push(file);
+    }
+    if (newFiles.length) {
+      pushLiveNote(job, `已修改 ${newFiles.slice(0, 3).join('、')}${newFiles.length > 3 ? ` 等 ${newFiles.length} 个文件` : ''}`);
+    }
     job.lastActivityMonoMs = performance.now();
     job.lastActivityAt = nowIso;
     notifyJobProgressListeners(job, `diff updated (${filesChangedCount} files)`);
@@ -1290,8 +1336,9 @@ async function main() {
     maxSessions: config.maxSessions,
   });
   const chatStore = openChatStore({ file: config.chatStorePath });
-  const chatBackgroundDir = path.dirname(config.storePath);
-  const chatBackgroundMetaPath = path.join(chatBackgroundDir, 'chat-background.json');
+  const chatAssetsDir = path.dirname(config.storePath);
+  const chatBackgroundMetaPath = path.join(chatAssetsDir, 'chat-background.json');
+  const chatAvatarsMetaPath = path.join(chatAssetsDir, 'chat-avatars.json');
 
   function readChatBackgroundMeta() {
     try {
@@ -1304,7 +1351,7 @@ async function main() {
             : meta.filename !== null || meta.mimeType !== null || meta.revision !== null)) {
         throw new Error(`Invalid chat background metadata: ${chatBackgroundMetaPath}`);
       }
-      if (meta.hasImage && !statSync(path.join(chatBackgroundDir, meta.filename)).isFile()) {
+      if (meta.hasImage && !statSync(path.join(chatAssetsDir, meta.filename)).isFile()) {
         return { ...DEFAULT_CHAT_BACKGROUND };
       }
       return meta;
@@ -1314,8 +1361,8 @@ async function main() {
     }
   }
 
-  function writeChatBackgroundFile(file, contents) {
-    mkdirSync(chatBackgroundDir, { recursive: true });
+  function writeChatAsset(file, contents) {
+    mkdirSync(chatAssetsDir, { recursive: true });
     const tmp = `${file}.${randomUUID()}.tmp`;
     writeFileSync(tmp, contents, { mode: 0o600, flag: 'wx' });
     try {
@@ -1327,7 +1374,29 @@ async function main() {
   }
 
   function writeChatBackgroundMeta(meta) {
-    writeChatBackgroundFile(chatBackgroundMetaPath, JSON.stringify(meta, null, 2) + '\n');
+    writeChatAsset(chatBackgroundMetaPath, JSON.stringify(meta, null, 2) + '\n');
+  }
+
+  function readChatAvatarsMeta() {
+    let meta;
+    try {
+      meta = JSON.parse(readFileSync(chatAvatarsMetaPath, 'utf8'));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      return { gemini: null, codex: null, user: null };
+    }
+    const invalidMeta = () => new Error(`Invalid chat avatar metadata: ${chatAvatarsMetaPath}`);
+    if (!isPlainObject(meta) || meta.version !== 1 || !isPlainObject(meta.avatars)) throw invalidMeta();
+    return mapChatAvatars(meta.avatars, (avatar, role) => {
+      if (avatar === null) return null;
+      if (!isPlainObject(avatar)) throw invalidMeta();
+      const { filename, mimeType, revision } = avatar;
+      const format = typeof mimeType === 'string' && mimeType.startsWith('image/') ? mimeType.slice(6) : '';
+      const extension = format === 'jpeg' ? 'jpg' : format;
+      if (!CHAT_AVATAR_FORMAT.test(format) || filename !== `chat-avatar-${role}.${extension}`
+          || typeof revision !== 'string' || !/^[0-9a-f]{8}$/.test(revision)) throw invalidMeta();
+      return avatar;
+    });
   }
 
   const diskJobs = createDiskJobStore(config.jobsDir, {
@@ -1597,6 +1666,8 @@ async function main() {
       phase: null,
       plan: null,
       diffSummary: null,
+      liveNotes: [],
+      _seenDiffFiles: new Set(),
       tokenUsage: null,
       activeActivities: new Map(),
       recentActivities: [],
@@ -2228,7 +2299,7 @@ async function main() {
     }
   };
 
-  const buildMonitorSnapshot = () => {
+  const buildMonitorSnapshot = ({ includeLiveNotes = true } = {}) => {
     const now = Date.now();
     const sessions = store.list();
     const inMemoryIds = new Set();
@@ -2253,6 +2324,7 @@ async function main() {
         status: job.settled ? 'completed_unclaimed' : 'running',
         elapsedMs: now - job.startedAt,
         telemetry: snapshotTelemetry(job),
+        ...(includeLiveNotes ? { liveNotes: [...job.liveNotes] } : {}),
         ...(fileChanges ? { fileChanges: fileChanges.files, totals: fileChanges.totals } : {}),
       };
     });
@@ -2305,6 +2377,7 @@ async function main() {
       knownWorkspaces,
       chatRooms: [{ id: 'all', label: '全部消息', count: chatMessages.length }, ...rooms.values()],
       chatBackground: { hasImage, softness, revision },
+      chatAvatars: mapChatAvatars(readChatAvatarsMeta(), (avatar) => avatar?.revision ?? null),
     };
   };
 
@@ -2315,7 +2388,7 @@ async function main() {
     if (isPlainObject(rawArgs) && Object.keys(rawArgs).length > 0) {
       throw new Error(`subagent_codex_list_sessions: unknown argument "${Object.keys(rawArgs)[0]}"`);
     }
-    const snapshot = buildMonitorSnapshot();
+    const snapshot = buildMonitorSnapshot({ includeLiveNotes: false });
     return {
       content: [
         {
@@ -2332,7 +2405,7 @@ async function main() {
       throw new Error('subagent_codex_monitor: arguments must be an object');
     }
     if (rawArgs?.cwd !== undefined) chatStore.setDefaultCwd(assertUsableCwd('cwd', rawArgs.cwd));
-    const snapshot = buildMonitorSnapshot();
+    const snapshot = buildMonitorSnapshot({ includeLiveNotes: false });
     const runningCount = snapshot.activeJobs.filter((j) => j.status === 'running').length;
     return {
       content: [
@@ -2353,16 +2426,23 @@ async function main() {
     if (rawArgs?.includeBackground === true) {
       snapshot.chatBackgroundData = handleAppGetBackground({}).structuredContent;
     }
+    if (rawArgs?.includeAvatars === true) {
+      snapshot.chatAvatarsData = mapChatAvatars(readChatAvatarsMeta(), (avatar) => {
+        if (avatar === null) return null;
+        const bytes = readFileSync(path.join(chatAssetsDir, avatar.filename));
+        return `data:${avatar.mimeType};base64,${bytes.toString('base64')}`;
+      });
+    }
     return {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: snapshot,
     };
   };
 
-  const chatResponse = (text, isError = false) => ({
+  const chatResponse = (text, isError = false, includeLiveNotes = true) => ({
     ...(isError ? { isError: true } : {}),
     content: [{ type: 'text', text }],
-    structuredContent: buildMonitorSnapshot(),
+    structuredContent: buildMonitorSnapshot({ includeLiveNotes }),
   });
 
   const handleChat = (rawArgs) => {
@@ -2370,12 +2450,13 @@ async function main() {
     const cwd = rawCwd === undefined ? undefined : assertUsableCwd('cwd', rawCwd);
     if (cwd !== undefined) chatStore.setDefaultCwd(cwd);
     chatStore.append({ sender: 'gemini', senderName: '哈基米', target, kind, text: message.trim(), sessionKey, cwd });
-    return chatResponse('Posted to group chat.');
+    return chatResponse('Posted to group chat.', false, false);
   };
 
   const handleAppChatPost = (rawArgs) => {
-    const { text, target = 'gemini', sessionKey, cwd } = validateChatArgs(APP_CHAT_POST_TOOL, rawArgs);
-    chatStore.append({ sender: 'user', senderName: '你', target, kind: 'chat', text: text.trim(), sessionKey, cwd });
+    const args = validateChatArgs(APP_CHAT_POST_TOOL, rawArgs);
+    const { text, target = 'gemini', sessionKey, cwd } = args;
+    chatStore.append({ sender: 'user', senderName: '你', target, kind: 'chat', text: text.trim(), quote: chatQuote(args), sessionKey, cwd });
     return chatResponse('已记录群消息。');
   };
 
@@ -2415,13 +2496,15 @@ async function main() {
     }
     const effectiveSessionKey = explicitSessionKey ?? defaultGroupSessionKeyForCwd(resolvedCwd);
     const roomId = explicitSessionKey || 'default';
-    const prompt = text || '请查看附带截图。';
+    const quote = chatQuote(args);
+    const message = text || '请查看附带截图。';
+    const prompt = quote ? `[引用 ${quote.senderName} 的消息：${quote.text}]\n\n${message}` : message;
     const sandbox = args.sandbox ?? 'workspace-write';
     const runningJobs = [...jobs.values()].filter((job) => !job.settled && !job.controller.signal.aborted);
     const job = runningJobs.find((item) => item.sessionKey === effectiveSessionKey)
       ?? (explicitSessionKey === undefined && runningJobs.length === 1 ? runningJobs[0] : undefined);
     const recordUserMessage = () => chatStore.append({
-      sender: 'user', senderName: '你', target: 'codex', kind: 'chat', text, roomId,
+      sender: 'user', senderName: '你', target: 'codex', kind: 'chat', text, quote, roomId,
       sessionKey: effectiveSessionKey, cwd: resolvedCwd, sandbox,
       images: validatedImages.length ? validatedImages.map((p) => ({ name: path.basename(p), path: p })) : null,
     });
@@ -2434,7 +2517,7 @@ async function main() {
       return chatResponse('已向运行中的啥子龙发送纠偏指令。');
     }
     const validated = validateSubagentArgs({
-      description: args.description?.trim() || makeShortDescription(prompt),
+      description: args.description?.trim() || makeShortDescription(message),
       prompt,
       images: validatedImages,
       cwd: resolvedCwd,
@@ -2529,7 +2612,7 @@ async function main() {
     if (softness !== undefined) meta.softness = Math.round(Math.min(100, Math.max(0, softness)));
 
     if (clear === true) {
-      if (previousFilename) rmSync(path.join(chatBackgroundDir, previousFilename), { force: true });
+      if (previousFilename) rmSync(path.join(chatAssetsDir, previousFilename), { force: true });
       writeChatBackgroundMeta({
         ...DEFAULT_CHAT_BACKGROUND,
         softness: softness === undefined ? DEFAULT_CHAT_BACKGROUND.softness : meta.softness,
@@ -2553,14 +2636,14 @@ async function main() {
 
       const ext = format === 'jpeg' ? 'jpg' : format;
       const filename = `chat-background.${ext}`;
-      writeChatBackgroundFile(path.join(chatBackgroundDir, filename), bytes);
+      writeChatAsset(path.join(chatAssetsDir, filename), bytes);
       Object.assign(meta, {
         hasImage: true, filename, mimeType: CHAT_BACKGROUND_MIME_TYPES.get(filename), revision: randomUUID().slice(0, 8),
       });
     }
     writeChatBackgroundMeta(meta);
     if (previousFilename && previousFilename !== meta.filename) {
-      rmSync(path.join(chatBackgroundDir, previousFilename), { force: true });
+      rmSync(path.join(chatAssetsDir, previousFilename), { force: true });
     }
     return chatResponse(dataUrl ? '已更新聊天背景。' : '已调整背景柔化。');
   };
@@ -2571,7 +2654,7 @@ async function main() {
     let dataUrl = null;
     if (meta.hasImage) {
       try {
-        const bytes = readFileSync(path.join(chatBackgroundDir, meta.filename));
+        const bytes = readFileSync(path.join(chatAssetsDir, meta.filename));
         if (bytes.length < 1 || bytes.length > MAX_CHAT_BACKGROUND_BYTES) {
           throw new Error('背景图片大小必须在 1 字节到 700 KiB 之间。');
         }
@@ -2648,10 +2731,46 @@ async function main() {
     };
   };
 
+  const handleAppSetAvatar = (rawArgs) => {
+    const { avatarRole: role, avatarDataUrl: dataUrl, avatarClear: clear } = rawArgs;
+    if (!CHAT_AVATAR_ROLES.includes(role)) throw new Error('avatarRole 必须是 gemini、codex 或 user。');
+    if (clear !== undefined && typeof clear !== 'boolean') throw new Error('avatarClear 必须是布尔值。');
+    if (dataUrl !== undefined && typeof dataUrl !== 'string') throw new Error('avatarDataUrl 必须是字符串。');
+
+    const avatars = readChatAvatarsMeta();
+    const previous = avatars[role];
+    let avatar = null;
+    if (clear !== true) {
+      const match = /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/.exec(dataUrl);
+      if (!match) throw new Error('头像必须是 PNG、JPEG、WebP 或 GIF 的 base64 数据。');
+      const [, format, base64] = match;
+      if (base64.length > 4 * Math.ceil(MAX_CHAT_AVATAR_BYTES / 3)) {
+        throw new Error('头像大小不能超过 200 KiB。');
+      }
+      const bytes = Buffer.from(base64, 'base64');
+      const mimeType = `image/${format}`;
+      if (dataUrl !== `data:${mimeType};base64,${bytes.toString('base64')}`) {
+        throw new Error('头像的 base64 数据格式无效。');
+      }
+      if (bytes.length > MAX_CHAT_AVATAR_BYTES) throw new Error('头像大小不能超过 200 KiB。');
+      const extension = format === 'jpeg' ? 'jpg' : format;
+      const filename = `chat-avatar-${role}.${extension}`;
+      avatar = { filename, mimeType, revision: randomUUID().slice(0, 8) };
+      writeChatAsset(path.join(chatAssetsDir, filename), bytes);
+    }
+    avatars[role] = avatar;
+    writeChatAsset(chatAvatarsMetaPath, JSON.stringify({ version: 1, avatars }, null, 2) + '\n');
+    if (previous && previous.filename !== avatar?.filename) {
+      rmSync(path.join(chatAssetsDir, previous.filename), { force: true });
+    }
+    return chatResponse(clear === true ? '已恢复默认头像。' : '已更新成员头像。');
+  };
+
   const handleAppSetDefaults = async (rawArgs) => {
     if (!isPlainObject(rawArgs)) {
       throw new Error('subagent_codex_app_set_defaults: arguments must be an object');
     }
+    if ('avatarRole' in rawArgs && rawArgs.avatarRole !== undefined) return handleAppSetAvatar(rawArgs);
     if ('bgDataUrl' in rawArgs || 'bgSoftness' in rawArgs || 'bgClear' in rawArgs) {
       return handleAppSetBackground({
         ...(rawArgs.bgDataUrl !== undefined ? { dataUrl: rawArgs.bgDataUrl } : {}),

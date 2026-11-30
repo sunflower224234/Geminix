@@ -9,6 +9,11 @@ const IDLE_QUIPS = [
   '你 轻轻敲了敲 啥子龙 的龙角：“醒醒，准备干活！”',
   '你 挥了挥小皮鞭，啥子龙自觉坐直了',
 ];
+const PET_QUIPS = [
+  '你 摸了摸 哈基米 的猫耳，架构灵感 +10% ✨',
+  '你 给 哈基米 投喂了一条小鱼干，哈基米发出咕噜咕噜声',
+  '你 轻轻揉了揉 哈基米 的呆毛：“今天也要稳稳验收哦！”',
+];
 
 function envelope(audio, start, attack, peak, end) {
   const gain = audio.createGain();
@@ -33,9 +38,9 @@ function playNoise(audio, buffer, { type, from, to = from, start, end, peak }) {
   noise.stop(end);
 }
 
-function floatBadge(anchor, label) {
+function floatBadge(anchor, label, className) {
   const pop = document.createElement('span');
-  pop.className = 'whip-pop';
+  pop.className = className;
   pop.textContent = label;
   pop.setAttribute('aria-hidden', 'true');
   document.body.append(pop);
@@ -57,23 +62,31 @@ function floatBadge(anchor, label) {
   }
 }
 
-export function createWhipController({ isSoundEnabled, onNotice }) {
+export function createInteractController({ isSoundEnabled, onNotice, onOverheatChange }) {
   let audio;
   let noise;
-  let combo = 0;
-  let comboTimer;
+  let whipCombo = 0;
+  let totalWhips = 0;
+  let overheated = false;
+  let whipTimer;
+  let overheatTimer;
+  let petCombo = 0;
+  let petTimer;
   const hitCleanups = new WeakMap();
 
-  async function playCrack() {
-    if (!isSoundEnabled() || !window.AudioContext) return;
+  async function enableAudio() {
+    if (!isSoundEnabled() || !window.AudioContext) return false;
     try {
       audio ??= new window.AudioContext();
       if (audio.state !== 'running') await audio.resume();
     } catch {
-      return; // Audio may be blocked by the host. Keep the visual feedback.
+      return false; // Audio may be blocked by the host. Keep the visual feedback.
     }
-    if (audio.state !== 'running' || !isSoundEnabled()) return;
+    return audio.state === 'running' && isSoundEnabled();
+  }
 
+  async function playCrack() {
+    if (!await enableAudio()) return;
     if (!noise) {
       noise = audio.createBuffer(1, Math.ceil(audio.sampleRate * 0.055), audio.sampleRate);
       const samples = noise.getChannelData(0);
@@ -94,10 +107,25 @@ export function createWhipController({ isSoundEnabled, onNotice }) {
     pitch.stop(end);
   }
 
-  function shake(avatar) {
+  async function playChime() {
+    if (!await enableAudio()) return;
+    const start = audio.currentTime;
+    for (const [frequency, offset, type] of [[1046, 0, 'sine'], [1318, 0.075, 'triangle']]) {
+      const note = audio.createOscillator();
+      const at = start + offset;
+      const end = at + 0.105;
+      note.type = type;
+      note.frequency.value = frequency;
+      note.connect(envelope(audio, at, 0.012, 0.065, end));
+      note.start(at);
+      note.stop(end);
+    }
+  }
+
+  function animateHit(avatar, className) {
     hitCleanups.get(avatar)?.();
     void avatar.offsetWidth;
-    avatar.classList.add('whip-hit');
+    avatar.classList.add(className);
     const timeout = setTimeout(cleanup, 400);
     avatar.addEventListener('animationend', cleanup, { once: true });
     hitCleanups.set(avatar, cleanup);
@@ -105,39 +133,74 @@ export function createWhipController({ isSoundEnabled, onNotice }) {
     function cleanup() {
       clearTimeout(timeout);
       avatar.removeEventListener('animationend', cleanup);
-      avatar.classList.remove('whip-hit');
+      avatar.classList.remove(className);
       hitCleanups.delete(avatar);
     }
   }
 
   function whip({ anchorEl, avatarEl, isRunning }) {
-    combo += 1;
-    clearTimeout(comboTimer);
-    comboTimer = setTimeout(() => { combo = 0; }, 4000);
+    whipCombo += 1;
+    totalWhips += 1;
+    clearTimeout(whipTimer);
+    whipTimer = setTimeout(() => { whipCombo = 0; }, 4000);
+    if (overheated || whipCombo >= 6) {
+      clearTimeout(overheatTimer);
+      overheatTimer = setTimeout(() => {
+        overheated = false;
+        onOverheatChange(false);
+      }, 15_000);
+      if (!overheated) {
+        overheated = true;
+        onOverheatChange(true);
+      }
+    }
     void playCrack();
 
     const avatar = avatarEl ?? anchorEl?.closest('.message')?.querySelector('.avatar-codex');
-    if (avatar) shake(avatar);
+    if (avatar) animateHit(avatar, 'whip-hit');
 
     let badge;
     let notice;
-    if (combo === 1) {
+    if (whipCombo === 1) {
       const quips = isRunning ? RUNNING_QUIPS : IDLE_QUIPS;
       badge = '啪！';
       notice = quips[Math.floor(Math.random() * quips.length)];
-    } else if (combo < 5) {
-      badge = `啪！×${combo}`;
-      notice = `你 连续鞭策了 啥子龙 ×${combo}，啥子龙正在疯狂敲键盘`;
-    } else if (combo < 10) {
-      badge = `啪啪啪！×${combo}`;
-      notice = `你 狂抽了 啥子龙 ×${combo}，小龙尾巴都快敲出火星子了`;
+    } else if (whipCombo < 6) {
+      badge = `啪！×${whipCombo}`;
+      notice = `你 连续鞭策了 啥子龙 ×${whipCombo}，啥子龙正在疯狂敲键盘`;
+    } else if (whipCombo < 10) {
+      badge = `🔥 红温加速！×${whipCombo}`;
+      notice = `你 狂抽了 啥子龙 ×${whipCombo}，小龙尾巴都快敲出火星子了`;
     } else {
-      badge = `冒烟加速！×${combo}`;
-      notice = `你 连续鞭策了 啥子龙 ×${combo}！再抽就要冒烟过热啦`;
+      badge = `💨 冒烟啦！×${whipCombo}`;
+      notice = `你 连续鞭策了 啥子龙 ×${whipCombo}！小龙已经冒烟啦`;
     }
-    if (anchorEl) floatBadge(anchorEl, badge);
+    if (anchorEl) floatBadge(anchorEl, badge, 'whip-pop');
     onNotice(notice);
   }
 
-  return { whip };
+  function pet({ anchorEl, avatarEl }) {
+    petCombo += 1;
+    clearTimeout(petTimer);
+    petTimer = setTimeout(() => { petCombo = 0; }, 4000);
+    void playChime();
+    animateHit(avatarEl, 'pet-hit');
+
+    let badge;
+    let notice;
+    if (petCombo === 1) {
+      badge = '✨ 摸摸头';
+      notice = PET_QUIPS[Math.floor(Math.random() * PET_QUIPS.length)];
+    } else if (petCombo < 5) {
+      badge = `✨ 咕噜咕噜 ×${petCombo}`;
+      notice = `你 连续摸了摸 哈基米 的猫耳 ×${petCombo}，咕噜声越来越响 ✨`;
+    } else {
+      badge = `🐟 投喂小鱼干 ×${petCombo}`;
+      notice = `你 疯狂投喂了 哈基米 ×${petCombo} 条小鱼干，猫耳开心到翘起来啦 🐟`;
+    }
+    floatBadge(anchorEl, badge, 'pet-pop');
+    onNotice(notice);
+  }
+
+  return { whip, pet, get totalWhips() { return totalWhips; } };
 }

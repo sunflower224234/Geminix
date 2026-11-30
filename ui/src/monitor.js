@@ -5,7 +5,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps/app-with-deps';
 import { escHtml as esc, renderMarkdown } from './markdown.js';
-import { createWhipController } from './whip.js';
+import { createInteractController } from './whip.js';
 
 const POLL_INTERVAL_MS = 2000;
 const MAX_PENDING_IMAGES = 4;
@@ -27,6 +27,15 @@ const ACTIVITY_LABELS = {
 };
 const RESULT_LABELS = { completed: '已完成', failed: '执行失败', cancelled: '已取消' };
 const AGENTS = { gemini: '哈基米', codex: '啥子龙' };
+const AVATAR_NAMES = { user: '你', ...AGENTS };
+const AVATAR_ROLES = Object.keys(AVATAR_NAMES);
+const SLASH_COMMANDS = [
+  { cmd: '/验收', desc: '让哈基米审查 diff 并测试验收', recipient: 'gemini', text: '请帮我审查当前工作区的 git diff 并跑测试验收，把结论发回研发群。' },
+  { cmd: '/审查diff', desc: '让啥子龙只读审查未提交改动', recipient: 'codex', sandbox: 'read-only', text: '请只读审查当前工作区的 git diff，指出潜在 bug、边界遗漏和可简化之处，不要修改文件。' },
+  { cmd: '/跑测试', desc: '让啥子龙运行项目构建与测试', recipient: 'codex', sandbox: 'workspace-write', text: '请运行当前项目的构建和测试命令，汇报完整结果。' },
+  { cmd: '/总结改动', desc: '让啥子龙只读总结当前改动', recipient: 'codex', sandbox: 'read-only', text: '请简洁总结当前工作区里所有未提交改动的要点和影响范围。' },
+  { cmd: '/新话题', desc: '重置啥子龙的群聊上下文记忆', action: 'new-topic' },
+];
 const LEADING_MENTION = /^@(哈基米|啥子龙)/;
 const TIME_FORMAT = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const ICONS = {
@@ -41,7 +50,7 @@ function icon(name) {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
 }
 
-const app = new App({ name: 'Codex 研发群', version: '0.4.0' }, {});
+const app = new App({ name: 'Codex 研发群', version: '0.5.0' }, {});
 const state = {
   snapshot: {
     sessions: [], activeJobs: [], recentCompletedJobs: [], chatMessages: [],
@@ -50,11 +59,16 @@ const state = {
     runtimeDefaults: { model: null, reasoningEffort: null },
     effectiveDefaults: { model: null, reasoningEffort: null },
     chatBackground: { hasImage: false, softness: 35, revision: null },
+    chatAvatars: { user: null, gemini: null, codex: null },
     serverTime: null,
   },
   roomId: 'all',
   renderedRoomId: null,
   recipient: 'gemini',
+  replyQuote: null,
+  slashIndex: 0,
+  slashDismissed: false,
+  whipOverheated: false,
   pendingImages: [],
   readingImages: 0,
   connected: false,
@@ -64,6 +78,10 @@ const state = {
   bgRevisionLoaded: null,
   bgFetchInFlight: false,
   bgSoftnessDraft: null,
+  customAvatars: { user: null, gemini: null, codex: null },
+  avatarRevisions: { user: null, gemini: null, codex: null },
+  avatarPendingRole: null,
+  avatarsFetchInFlight: false,
   openDetailIds: new Set(),
   actions: new Set(),
 };
@@ -93,7 +111,7 @@ document.getElementById('app').innerHTML = `
         <button id="refresh-btn" type="button">刷新</button>
         <button id="clear-btn" type="button" data-lock="clear">清空群聊</button>
         <label class="toggle-label"><input id="auto-refresh-toggle" type="checkbox" checked />自动刷新</label>
-        <label class="toggle-label"><input id="whip-sound-toggle" type="checkbox" checked />鞭策音效</label>
+        <label class="toggle-label"><input id="whip-sound-toggle" type="checkbox" checked />互动音效</label>
       </div>
       <form id="workspace-form" class="workspace-form">
         <label for="workspace-input">工作区目录</label>
@@ -115,6 +133,12 @@ document.getElementById('app').innerHTML = `
           <input id="bg-softness-range" type="range" min="0" max="100" step="5" value="35" />
         </div>
       </section>
+      <section class="avatar-controls" aria-labelledby="avatar-controls-title">
+        <h2 id="avatar-controls-title">成员头像</h2>
+        <div id="avatar-settings" class="avatar-settings"></div>
+        <input id="avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+        <button id="avatar-reset-btn" type="button" data-lock="avatars">重置头像</button>
+      </section>
       <div id="sessions-region"></div>
     </section>
     <div id="banner" class="banner" role="status" hidden></div>
@@ -128,6 +152,7 @@ document.getElementById('app').innerHTML = `
       </main>
     </div>
     <footer class="bottom-dock">
+      <div id="slash-menu" class="slash-menu" role="listbox" aria-label="快捷命令" hidden></div>
       <div class="composer-toolbar">
         <div class="recipient-group" aria-label="收件人">
           <button class="recipient" id="target-gemini" type="button" aria-pressed="true">@哈基米</button>
@@ -139,10 +164,13 @@ document.getElementById('app').innerHTML = `
         </select>
       </div>
       <div id="pending-images" class="pending-images" aria-label="待发送截图" hidden></div>
+      <div id="reply-quote-bar" class="reply-quote-bar" hidden>
+        <span id="reply-quote-text"></span><button id="reply-quote-clear" type="button" aria-label="取消引用">×</button>
+      </div>
       <form class="composer-box" id="composer-form">
         <button id="attach-image-btn" class="icon-button" type="button" aria-label="附带截图" title="附带截图">${icon('image')}</button>
         <input id="image-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
-        <textarea id="composer-input" rows="1" aria-label="群聊消息" placeholder="发消息给哈基米…"></textarea>
+        <textarea id="composer-input" rows="1" aria-label="群聊消息" aria-controls="slash-menu" aria-autocomplete="list" placeholder="发消息给哈基米…"></textarea>
         <button id="send-btn" class="send-btn" type="submit" disabled>发送</button>
       </form>
       <div class="dock-footer">
@@ -171,12 +199,18 @@ const bgVeil = byId('chat-bg-veil');
 const bgFileInput = byId('bg-file-input');
 const bgSoftnessRange = byId('bg-softness-range');
 const bgSoftnessValue = byId('bg-softness-val');
+const avatarFileInput = byId('avatar-file-input');
+const slashMenu = byId('slash-menu');
 const whipSound = byId('whip-sound-toggle');
 const whipNotice = byId('whip-notice');
 const whipNoticeText = whipNotice.appendChild(document.createElement('span'));
 let whipNoticeTimer;
-const whipController = createWhipController({
+const interact = createInteractController({
   isSoundEnabled: () => whipSound.checked,
+  onOverheatChange(overheated) {
+    state.whipOverheated = overheated;
+    syncOverheat();
+  },
   onNotice(text) {
     const wasNearBottom = isNearBottom();
     whipNoticeText.textContent = text;
@@ -258,16 +292,19 @@ function syncModelSelectors() {
 
 const AVATARS = typeof __AVATAR_DATA__ !== 'undefined' ? __AVATAR_DATA__ : {};
 
-function avatar(sender) {
-  const src = AVATARS[sender];
+function avatar(sender, settings = false) {
+  const src = state.customAvatars[sender] ?? AVATARS[sender];
   const imgClass = src ? ' has-img' : '';
+  const label = AVATAR_NAMES[sender];
+  const inner = src ? `<img src="${esc(src)}" alt="" draggable="false" />` : sender === 'user' ? label : icon(sender);
+  if (settings) {
+    return `<button class="avatar avatar-${sender}${imgClass}" type="button" data-avatar-role="${sender}" data-lock="avatars" title="更换${label}的头像" aria-label="更换${label}的头像">${inner}</button>`;
+  }
   if (sender === 'user') {
-    const inner = src ? `<img src="${src}" alt="你" draggable="false" />` : '你';
     return `<span class="avatar avatar-user${imgClass}" aria-hidden="true">${inner}</span>`;
   }
-  const inner = src ? `<img src="${src}" alt="${AGENTS[sender]}" draggable="false" />` : icon(sender);
-  const title = sender === 'codex' ? '单击 @啥子龙 · 双击抽一鞭' : `点击 @${AGENTS[sender]}`;
-  return `<button class="avatar avatar-${sender}${imgClass}" type="button" data-recipient="${sender}" title="${title}" aria-label="@${AGENTS[sender]}">${inner}</button>`;
+  const title = sender === 'codex' ? '单击 @啥子龙 · 双击抽一鞭' : '单击 @哈基米 · 双击摸猫耳';
+  return `<button class="avatar avatar-${sender}${imgClass}" type="button" data-recipient="${sender}" title="${title}" aria-label="@${label}">${inner}</button>`;
 }
 
 function renderBubble({ sender, senderName, body, key }) {
@@ -280,7 +317,13 @@ function renderBubble({ sender, senderName, body, key }) {
       ${avatar(sender)}
       <div class="message-content">
         ${senderHeader}
-        <div class="bubble">${body}</div>
+        <div class="bubble">
+          ${body}
+          <div class="msg-hover-actions">
+            <button type="button" data-quote-msg="${esc(key)}">引用</button>
+            <button type="button" data-copy-msg="${esc(key)}">复制</button>
+          </div>
+        </div>
       </div>
     </article>`;
 }
@@ -313,7 +356,7 @@ function renderMessageImages(images) {
 }
 
 function renderMessage(message) {
-  const { id, sender, senderName, target, kind, text, detail, fileChanges, totals, status, elapsedMs } = message;
+  const { id, sender, senderName, target, kind, text, quote, detail, fileChanges, totals, status, elapsedMs } = message;
   if (sender === 'system') {
     return `<div class="system-message" data-stream-key="${esc(id)}"><span>${esc(text)}</span></div>`;
   }
@@ -322,6 +365,7 @@ function renderMessage(message) {
   const hasFiles = Boolean(fileChanges?.length);
   const showFooter = sender === 'codex' && kind === 'result' && (hasFiles || status === 'failed' || status === 'cancelled');
   const body = `
+    ${quote ? `<div class="msg-quote">${esc(quote.senderName)}：${esc(quote.text)}</div>` : ''}
     <div class="prose">${addressedTo}${renderMarkdown(text)}</div>
     ${renderMessageImages(message.images)}
     ${detail ? `<details class="msg-detail" data-detail-id="${esc(id)}" ${state.openDetailIds.has(id) ? 'open' : ''}>
@@ -359,12 +403,14 @@ function renderRunningJob(job) {
   const body = `
     <div class="running-heading">
       <span class="live-status running"><span class="dot"></span>${esc(phase)} · ${formatDuration(job.elapsedMs)}</span>
+      <span class="overheat-badge" hidden>🔥 红温中</span>
       <div class="running-actions">
         <button class="whip-btn" type="button" data-whip-job="${esc(jobId)}" title="拿小皮鞭催一催（纯解压不耗 Token）">${icon('whip')}鞭策</button>
         <button class="cancel-btn" type="button" data-cancel-job="${esc(jobId)}" data-lock="cancel:${esc(jobId)}">取消</button>
       </div>
     </div>
     <div class="job-title">${esc(job.description)}</div>
+    ${job.liveNotes?.length ? `<ul class="live-notes" aria-label="实时进度">${job.liveNotes.slice(-4).map((note) => `<li>${esc(note)}</li>`).join('')}</ul>` : ''}
     ${renderPlan(tel.plan)}
     ${renderFileChanges(job.fileChanges, job.totals, '实时变更')}
     <details class="msg-detail" data-detail-id="${esc(key)}" ${state.openDetailIds.has(key) ? 'open' : ''}>
@@ -427,6 +473,12 @@ function runningInRoom() {
   });
 }
 
+function syncOverheat() {
+  const overheated = state.whipOverheated || runningInRoom().some((job) => job.elapsedMs >= 120_000);
+  for (const avatar of document.querySelectorAll('.avatar-codex')) avatar.classList.toggle('overheated', overheated);
+  for (const badge of document.querySelectorAll('.overheat-badge')) badge.hidden = !overheated;
+}
+
 function canSteer() {
   const jobs = runningInRoom();
   if (roomArgs().sessionKey !== undefined) return jobs.length > 0;
@@ -457,6 +509,57 @@ function syncComposer() {
     : '发消息给哈基米…';
   byId('attach-image-btn').disabled = state.pendingImages.length + state.readingImages >= MAX_PENDING_IMAGES;
   byId('send-btn').disabled = !state.connected || !canSend || state.readingImages > 0 || state.actions.has('send');
+}
+
+function setReplyQuote(quote) {
+  state.replyQuote = quote;
+  byId('reply-quote-bar').hidden = quote === null;
+  const preview = quote ? quote.text.replace(/\s+/g, ' ').trim() : '';
+  byId('reply-quote-text').textContent = quote ? `回复 ${quote.senderName}：${preview}` : '';
+}
+
+function quoteArgs(quote) {
+  return quote ? { quoteSender: quote.senderName, quoteText: quote.text } : {};
+}
+
+function matchingSlashCommands() {
+  const query = input.value.slice(1).trim().toLowerCase();
+  return SLASH_COMMANDS.filter(({ cmd }) => cmd.slice(1).includes(query));
+}
+
+function syncSlashMenu() {
+  slashMenu.hidden = state.slashDismissed || !input.value.startsWith('/') || /[\r\n]/.test(input.value);
+  input.removeAttribute('aria-activedescendant');
+  if (slashMenu.hidden) return;
+  const commands = matchingSlashCommands();
+  const markup = commands.map(({ cmd, desc }, index) => `
+    <div class="slash-option" id="slash-option-${index}" role="option" aria-selected="${index === state.slashIndex}" data-slash-index="${index}">
+      <strong>${esc(cmd)}</strong><span>${esc(desc)}</span>
+    </div>`).join('');
+  syncHtml(slashMenu, markup || '<div class="slash-empty">没有匹配的命令</div>');
+  if (commands.length) input.setAttribute('aria-activedescendant', `slash-option-${state.slashIndex}`);
+}
+
+function selectSlashCommand(command) {
+  state.slashDismissed = true;
+  if (command.action === 'new-topic') {
+    const draft = input.value;
+    startNewTopic(() => {
+      if (input.value === draft) setComposerText('');
+    });
+    syncSlashMenu();
+    return;
+  }
+  setComposerText(command.text);
+  if (command.sandbox) byId('sandbox-select').value = command.sandbox;
+  selectRecipient(command.recipient);
+}
+
+function setComposerText(text) {
+  input.value = text;
+  fitTextarea();
+  syncComposer();
+  syncSlashMenu();
 }
 
 function renderPendingImages() {
@@ -508,6 +611,28 @@ async function compressBackgroundImage(file) {
   throw new Error('背景图片压缩后仍超过 600 KiB。');
 }
 
+async function cropAvatarImage(file) {
+  if (!IMAGE_TYPE.test(file.type) || file.size === 0) {
+    throw new Error('请选择非空的 PNG、JPEG、WebP 或 GIF 头像图片。');
+  }
+  const image = new Image();
+  image.src = await readImageDataUrl(file, '头像图片');
+  await image.decode().catch(() => { throw new Error('无法解码头像图片。'); });
+  const { naturalWidth: width, naturalHeight: height } = image;
+  const edge = Math.min(width, height);
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 144;
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, 144, 144);
+  context.drawImage(image, (width - edge) / 2, (height - edge) / 2, edge, edge, 0, 0, 144, 144);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+  if (!dataUrl.startsWith('data:image/jpeg;base64,') || dataUrl.split(',')[1].length > 150 * 1024 * 4 / 3) {
+    throw new Error('头像必须压缩为 150 KiB 以内的 JPEG。');
+  }
+  return dataUrl;
+}
+
 async function addPendingImages(files) {
   const capacity = MAX_PENDING_IMAGES - state.pendingImages.length - state.readingImages;
   if (!capacity) throw new Error('最多附带 4 张截图。');
@@ -543,6 +668,7 @@ function syncActionButtons() {
   }
   byId('clear-btn').disabled ||= !state.snapshot.chatMessages.some((message) => state.roomId === 'all' || message.roomId === state.roomId);
   byId('bg-clear-btn').disabled ||= !state.snapshot.chatBackground.hasImage;
+  byId('avatar-reset-btn').disabled ||= !AVATAR_ROLES.some((role) => state.snapshot.chatAvatars[role] !== null);
   bgSoftnessRange.disabled = !state.connected || state.actions.has('bg') || !state.snapshot.chatBackground.hasImage;
   syncComposer();
 }
@@ -594,6 +720,32 @@ async function fetchChatBackground(revision) {
   }
 }
 
+function syncChatAvatars() {
+  if (state.connected && !state.avatarsFetchInFlight && AVATAR_ROLES.some((role) =>
+    role !== state.avatarPendingRole && state.avatarRevisions[role] !== state.snapshot.chatAvatars[role])) {
+    void fetchChatAvatars();
+  }
+}
+
+async function fetchChatAvatars() {
+  state.avatarsFetchInFlight = true;
+  try {
+    const { structuredContent: { chatAvatars, chatAvatarsData } } = await callTool('snapshot', { includeAvatars: true });
+    for (const role of AVATAR_ROLES) {
+      if (role === state.avatarPendingRole || chatAvatars[role] !== state.snapshot.chatAvatars[role]) continue;
+      state.avatarRevisions[role] = chatAvatars[role];
+      state.customAvatars[role] = chatAvatarsData[role];
+    }
+    renderSnapshot();
+  } catch (error) {
+    setBanner('error', `读取成员头像失败：${error.message}`);
+    return;
+  } finally {
+    state.avatarsFetchInFlight = false;
+  }
+  syncChatAvatars();
+}
+
 function scrollToBottom() {
   stream.scrollTop = stream.scrollHeight;
 }
@@ -615,6 +767,8 @@ function renderSnapshot() {
     ...knownWorkspaces.map((cwd) => ({ value: cwd, label: folderName(cwd), title: cwd })),
   ], '');
   syncHtml(byId('sessions-region'), renderSessions(sessions));
+  syncHtml(byId('avatar-settings'), AVATAR_ROLES.map((role) => `
+    <div class="avatar-setting">${avatar(role, true)}<span>${AVATAR_NAMES[role]}</span></div>`).join(''));
 
   const runningJobs = runningInRoom();
   byId('top-status').classList.toggle('running', runningJobs.length > 0);
@@ -625,6 +779,7 @@ function renderSnapshot() {
   const scrollTop = stream.scrollTop;
   syncHtml(byId('chat-history'), renderHistory(messages) || (runningJobs.length ? '' : '<p class="chat-empty">还没有消息</p>'));
   syncHtml(byId('live-jobs'), runningJobs.map(renderRunningJob).join(''));
+  syncOverheat();
   if (roomChanged || wasNearBottom) scrollToBottom();
   else stream.scrollTop = scrollTop;
   state.renderedRoomId = state.roomId;
@@ -634,6 +789,7 @@ function renderSnapshot() {
     : '连接中…';
   syncModelSelectors();
   syncChatBackground();
+  syncChatAvatars();
   syncActionButtons();
 }
 
@@ -680,17 +836,18 @@ function roomArgs(roomId = state.roomId) {
   };
 }
 
-async function sendToGemini(text, context, onPosted) {
+async function sendToGemini(text, context, onPosted, quote = null) {
   if (!state.canSendMessage) {
     setBanner('error', '当前视图不支持直接唤醒哈基米，请在右侧边栏打开');
     return;
   }
-  await callTool('chat_post', { text, target: 'gemini', ...context });
+  await callTool('chat_post', { text, target: 'gemini', ...context, ...quoteArgs(quote) });
   onPosted();
   scrollToBottom();
   let result;
   try {
-    result = await app.sendMessage({ role: 'user', content: [{ type: 'text', text: `[研发群消息] ${text}` }] });
+    const quotedText = quote ? `[引用 ${quote.senderName}: ${quote.text}]\n${text}` : text;
+    result = await app.sendMessage({ role: 'user', content: [{ type: 'text', text: `[研发群消息] ${quotedText}` }] });
   } catch (error) {
     throw new Error(`群消息已记录，唤醒哈基米失败：${error.message}`, { cause: error });
   }
@@ -716,17 +873,15 @@ function submitMessage() {
   const images = recipient === 'codex' ? [...state.pendingImages] : [];
   if ((!text && !images.length) || state.readingImages > 0) return;
   const draft = input.value;
+  const quote = state.replyQuote;
   const clearSentDraft = () => {
-    if (input.value === draft) {
-      input.value = '';
-      fitTextarea();
-      syncComposer();
-    }
+    if (input.value === draft) setComposerText('');
+    if (state.replyQuote === quote) setReplyQuote(null);
   };
   const context = roomArgs();
   void performAction('send', async () => {
     if (recipient === 'gemini') {
-      await sendToGemini(text, { ...context, cwd: context.cwd ?? state.snapshot.defaultCwd ?? undefined }, clearSentDraft);
+      await sendToGemini(text, { ...context, cwd: context.cwd ?? state.snapshot.defaultCwd ?? undefined }, clearSentDraft, quote);
     } else {
       const sandbox = byId('sandbox-select').value;
       const imageDataUrls = images.map(({ name, dataUrl }) => ({ dataUrl, ...(name ? { filename: name } : {}) }));
@@ -734,6 +889,7 @@ function submitMessage() {
         text,
         ...(imageDataUrls.length ? { imageDataUrls } : {}),
         ...context,
+        ...quoteArgs(quote),
         sandbox,
       });
       state.pendingImages = state.pendingImages.filter((image) => !images.includes(image));
@@ -742,6 +898,16 @@ function submitMessage() {
       setBanner('ok', toolText(result));
       scrollToBottom();
     }
+  });
+}
+
+function startNewTopic(onOpened) {
+  const context = roomArgs();
+  void performAction('new-topic', async () => {
+    const result = await callTool('close', { newTopic: true, ...context, cwd: context.cwd ?? state.snapshot.defaultCwd ?? undefined });
+    onOpened?.();
+    setBanner('ok', toolText(result));
+    scrollToBottom();
   });
 }
 
@@ -780,12 +946,11 @@ function copyWithTextarea(code) {
   }
 }
 
-async function copyCode(button) {
-  const code = button.dataset.copyCode;
+async function copyText(button, text) {
   if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(code).catch(() => copyWithTextarea(code));
+    await navigator.clipboard.writeText(text).catch(() => copyWithTextarea(text));
   } else {
-    copyWithTextarea(code);
+    copyWithTextarea(text);
   }
   button.textContent = '已复制';
   button.disabled = true;
@@ -892,14 +1057,39 @@ bgSoftnessRange.addEventListener('change', () => {
     }
   });
 });
-byId('new-topic-btn').addEventListener('click', () => {
-  const context = roomArgs();
-  void performAction('new-topic', async () => {
-    const result = await callTool('close', { newTopic: true, ...context, cwd: context.cwd ?? state.snapshot.defaultCwd ?? undefined });
-    setBanner('ok', toolText(result));
-    scrollToBottom();
+avatarFileInput.addEventListener('change', () => {
+  const [file] = avatarFileInput.files;
+  const role = avatarFileInput.dataset.role;
+  avatarFileInput.value = '';
+  if (!file) return;
+  void performAction('avatars', async () => {
+    const dataUrl = await cropAvatarImage(file);
+    const previous = state.customAvatars[role];
+    state.avatarPendingRole = role;
+    state.customAvatars[role] = dataUrl;
+    renderSnapshot();
+    try {
+      const result = await callTool('config', { avatarRole: role, avatarDataUrl: dataUrl });
+      state.avatarRevisions[role] = result.structuredContent.chatAvatars[role];
+      setBanner('ok', toolText(result), 2500);
+    } catch (error) {
+      state.customAvatars[role] = previous;
+      throw error;
+    } finally {
+      state.avatarPendingRole = null;
+      renderSnapshot();
+    }
   });
 });
+byId('avatar-reset-btn').addEventListener('click', () => {
+  void performAction('avatars', async () => {
+    for (const role of AVATAR_ROLES) {
+      if (state.snapshot.chatAvatars[role] !== null) await callTool('config', { avatarRole: role, avatarClear: true });
+    }
+    setBanner('ok', '已恢复默认头像。', 2500);
+  });
+});
+byId('new-topic-btn').addEventListener('click', () => startNewTopic());
 byId('refresh-btn').addEventListener('click', () => void refreshSnapshot(true));
 byId('clear-btn').addEventListener('click', () => {
   void performAction('clear', async () => {
@@ -918,8 +1108,19 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && autoRefresh.checked) void refreshSnapshot();
 });
 input.addEventListener('input', () => {
+  state.slashIndex = 0;
+  state.slashDismissed = false;
   fitTextarea();
   syncComposer();
+  syncSlashMenu();
+});
+byId('reply-quote-clear').addEventListener('click', () => {
+  setReplyQuote(null);
+  input.focus();
+});
+slashMenu.addEventListener('click', (event) => {
+  const option = event.target.closest('[data-slash-index]');
+  if (option) selectSlashCommand(matchingSlashCommands()[Number(option.dataset.slashIndex)]);
 });
 input.addEventListener('paste', (event) => {
   const files = Array.from(event.clipboardData.items)
@@ -944,7 +1145,35 @@ pendingImages.addEventListener('click', (event) => {
   input.focus();
 });
 input.addEventListener('keydown', (event) => {
-  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+  if (event.isComposing) return;
+  if (!slashMenu.hidden) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      state.slashDismissed = true;
+      syncSlashMenu();
+      return;
+    }
+    const commands = matchingSlashCommands();
+    if (commands.length && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+      event.preventDefault();
+      const step = event.key === 'ArrowUp' ? -1 : 1;
+      state.slashIndex = (state.slashIndex + step + commands.length) % commands.length;
+      syncSlashMenu();
+      byId(`slash-option-${state.slashIndex}`).scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if (commands.length && event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      selectSlashCommand(commands[state.slashIndex]);
+      return;
+    }
+  }
+  if (event.key === 'Escape' && state.replyQuote) {
+    event.preventDefault();
+    setReplyQuote(null);
+    return;
+  }
+  if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault();
     submitMessage();
   }
@@ -976,17 +1205,29 @@ stream.addEventListener('toggle', (event) => {
 stream.addEventListener('click', (event) => {
   const button = event.target.closest('button');
   if (!button) return;
-  const { recipient, openFile: file, cancelJob, review } = button.dataset;
-  if (button.matches('[data-copy-code]')) {
-    void copyCode(button).catch((error) => setBanner('error', error.message));
+  const { recipient, openFile: file, cancelJob, review, copyCode, quoteMsg, copyMsg } = button.dataset;
+  if (copyCode !== undefined) {
+    void copyText(button, copyCode).catch((error) => setBanner('error', error.message));
+  } else if (quoteMsg || copyMsg) {
+    const key = quoteMsg ?? copyMsg;
+    const message = key.startsWith('live:')
+      ? { senderName: AGENTS.codex, text: button.closest('.message').querySelector('.job-title').textContent }
+      : state.snapshot.chatMessages.find(({ id }) => id === key);
+    const text = message.text || message.images?.map(({ name }) => name).join('、') || '';
+    if (quoteMsg) {
+      setReplyQuote({ id: key, senderName: message.senderName.slice(0, 32), text: text.slice(0, 200) });
+      input.focus();
+    } else {
+      void copyText(button, text).catch((error) => setBanner('error', error.message));
+    }
   } else if (button.matches('[data-whip-job]')) {
-    whipController.whip({
+    interact.whip({
       anchorEl: button,
       avatarEl: button.closest('.message')?.querySelector('.avatar-codex'),
       isRunning: true,
     });
   } else if (recipient) {
-    if (recipient === 'codex' && event.detail > 0) {
+    if (event.detail > 0) {
       // Give a second pointer click time to arrive before changing the draft or focus.
       clearTimeout(avatarClickTimer);
       if (event.detail === 1) avatarClickTimer = setTimeout(() => selectRecipient(recipient), 240);
@@ -1005,13 +1246,21 @@ stream.addEventListener('click', (event) => {
   }
 });
 stream.addEventListener('dblclick', (event) => {
-  const avatarBtn = event.target.closest('.avatar-codex');
+  const avatarBtn = event.target.closest('.avatar[data-recipient]');
   if (!avatarBtn) return;
   event.preventDefault();
   clearTimeout(avatarClickTimer);
-  whipController.whip({ anchorEl: avatarBtn, avatarEl: avatarBtn, isRunning: runningInRoom().length > 0 });
+  const target = { anchorEl: avatarBtn, avatarEl: avatarBtn };
+  if (avatarBtn.dataset.recipient === 'gemini') interact.pet(target);
+  else interact.whip({ ...target, isRunning: runningInRoom().length > 0 });
 });
 drawer.addEventListener('click', (event) => {
+  const avatarButton = event.target.closest('[data-avatar-role]');
+  if (avatarButton) {
+    avatarFileInput.dataset.role = avatarButton.dataset.avatarRole;
+    avatarFileInput.click();
+    return;
+  }
   const button = event.target.closest('[data-close-session]');
   if (!button) return;
   const { sessionKey, threadId, cwd } = state.snapshot.sessions[Number(button.dataset.closeSession)];

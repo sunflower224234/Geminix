@@ -13,9 +13,10 @@ Codex (`codex app-server --stdio` via MCP server `codex-subagent_codex-subagent`
 ### Phase 0: Open 3-Way Collaboration Group (`subagent_codex_monitor`)
 - Before or alongside delegating any non-trivial Codex task, call `subagent_codex_monitor` (passing `{ cwd }` when known, or `{}`) on `codex-subagent_codex-subagent` so Antigravity opens the **Codex 研发群** side pane (users can also open it anytime from the side pane `+` menu).
 - The side pane is a WeChat-style 3-way group chat (**你 / 哈基米 / 啥子龙**) with room switching, workspace & persistent-session drawer, live running Codex bubbles (plan steps, file diffs `+added -deleted` with click-to-open, collapsible execution details, cancel), direct `@啥子龙` messaging/steering, one-click `@哈基米验收`, and synced **Model & Reasoning Effort** selectors.
-- **Group Chat Sync Discipline**:
+- **Group Chat Sync & Team Chemistry Discipline**:
   - `subagent_codex` dispatches, `steer`s, and Codex completion results are automatically recorded in the group chat.
-  - When replying to a `[研发群消息]` from the user or finishing a code review / acceptance check, call `subagent_codex_chat` with a concise summary (`kind: "chat" | "review" | "status"`) so key collaboration milestones stay visible in the group chat without spamming full long-form replies.
+  - During 45s checkpoints, when meaningful progress happens (key files written, tests started, or steering needed), post a brief, natural live check-in to the group via `subagent_codex_chat` (`kind: "status"`) so the user can follow progress inside the chat without noisy spam.
+  - After auditing `git diff` and running tests/builds yourself, post a concise review verdict back to the group via `subagent_codex_chat` (`kind: "review"`)—briefly acknowledge real highlights when warranted and note any fixes plainly, keeping it natural without forced praise. When replying to a `[研发群消息]`, also sync your concise reply via `subagent_codex_chat`.
 
 ### Phase 1: Architecture & Scope Spec (Antigravity)
 1. Inspect the relevant files and baseline `git status --short` in Antigravity first so pre-existing dirty files are not confused with Codex edits.

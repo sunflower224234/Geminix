@@ -66,6 +66,7 @@ export function openChatStore({ file, maxMessages = MAX_CHAT_MESSAGES }) {
         status: entry.status ?? null,
         fileChanges: entry.fileChanges ?? null,
         images: entry.images ?? null,
+        quote: entry.quote ?? null,
         totals: entry.totals ?? null,
         createdAt: entry.createdAt ?? new Date().toISOString(),
       };
