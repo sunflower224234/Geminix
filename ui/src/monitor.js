@@ -55,7 +55,7 @@ const state = {
   snapshot: {
     sessions: [], activeJobs: [], recentCompletedJobs: [], chatMessages: [],
     chatRooms: [{ id: 'all', label: '全部消息', count: 0 }],
-    knownWorkspaces: [], defaultCwd: null, groupSessionKey: null, availableModels: [],
+    knownWorkspaces: [], defaultCwd: null, groupSessionKey: null, availableModels: [], legacyCount: 0,
     runtimeDefaults: { model: null, reasoningEffort: null },
     effectiveDefaults: { model: null, reasoningEffort: null },
     chatBackground: { hasImage: false, softness: 35, revision: null },
@@ -63,6 +63,8 @@ const state = {
     serverTime: null,
   },
   roomId: 'all',
+  boundConversationId: null,
+  userPinnedRoom: false,
   renderedRoomId: null,
   recipient: 'gemini',
   replyQuote: null,
@@ -139,6 +141,7 @@ document.getElementById('app').innerHTML = `
         <input id="avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
         <button id="avatar-reset-btn" type="button" data-lock="avatars">重置头像</button>
       </section>
+      <section id="rooms-region" aria-label="对话管理"></section>
       <div id="sessions-region"></div>
     </section>
     <div id="banner" class="banner" role="status" hidden></div>
@@ -254,6 +257,22 @@ function syncSelect(id, options, value) {
   syncHtml(select, options.map(({ value, label, title }) =>
     `<option value="${esc(value)}"${title ? ` title="${esc(title)}"` : ''}>${esc(label)}</option>`).join(''));
   if (select.value !== value) select.value = value;
+}
+
+function syncRoomSelect(chatRooms, convRooms) {
+  const option = ({ id, label, count }) => `<option value="${esc(id)}">${esc(label)} (${count})</option>`;
+  const group = (label, rooms) => rooms.length
+    ? `<optgroup label="${label}">${rooms.map(option).join('')}</optgroup>`
+    : '';
+  const select = byId('room-select');
+  const html = convRooms.length
+    ? group('当前对话', convRooms.filter((room) => room.conversationId === state.boundConversationId))
+      + group('其他对话', convRooms.filter((room) => room.conversationId !== state.boundConversationId))
+      + group('汇总与归档', chatRooms.filter(({ id }) => id === 'all' || id === 'legacy'))
+    : chatRooms.map(option).join('') + (chatRooms.some(({ id }) => id === state.roomId)
+      ? '' : option({ id: state.roomId, label: state.roomId, count: 0 }));
+  syncHtml(select, html);
+  if (select.value !== state.roomId) select.value = state.roomId;
 }
 
 function findModel(slug) {
@@ -440,6 +459,28 @@ function renderHistory(messages) {
   }).join('');
 }
 
+function renderRooms(convRooms, legacyCount) {
+  return `
+    <div class="rooms-heading">
+      <h2>对话管理 (${convRooms.length})</h2>
+      ${legacyCount > 0 ? `<button type="button" data-clear-legacy data-lock="clear">清理历史归档 (${legacyCount})</button>` : ''}
+    </div>
+    ${convRooms.length ? `<div class="sessions-list">
+      ${convRooms.map((room) => `
+        <div class="session-row session-top">
+          <div class="session-label">
+            <div class="room-title"><strong title="${esc(room.label)}">${esc(room.label)}</strong>${room.isCurrent ? '<span class="room-current">当前</span>' : ''}</div>
+            <span title="${esc(room.cwd ?? '')}">${room.cwd ? `${esc(folderName(room.cwd))} · ` : ''}${room.count} 条消息</span>
+          </div>
+          <div class="room-actions">
+            ${room.id !== state.roomId ? `<button type="button" data-switch-room="${esc(room.id)}">切换</button>` : ''}
+            ${room.count > 0 ? `<button type="button" data-clear-room="${esc(room.conversationId)}" data-lock="clear">清空</button>` : ''}
+            <button type="button" data-delete-conv="${esc(room.conversationId)}" data-lock="delete:${esc(room.conversationId)}"${room.running ? ' data-unavailable disabled' : ''}>删除</button>
+          </div>
+        </div>`).join('')}
+    </div>` : ''}`;
+}
+
 function renderSessions(sessions) {
   if (!sessions.length) return '<p class="session-empty">暂无持久会话</p>';
   return `
@@ -467,9 +508,16 @@ function renderSessions(sessions) {
 
 function runningInRoom() {
   const { activeJobs, groupSessionKey } = state.snapshot;
-  return activeJobs.filter((job) => {
+  const runningJobs = activeJobs.filter((job) => job.status === 'running');
+  if (state.roomId === 'all') return runningJobs;
+  if (state.roomId === 'legacy') return runningJobs.filter((job) => !job.conversationId);
+  if (state.roomId.startsWith('conv:')) {
+    const conversationId = state.roomId.slice(5);
+    return runningJobs.filter((job) => job.conversationId === conversationId || job.roomId === state.roomId);
+  }
+  return runningJobs.filter((job) => {
     const roomId = job.sessionKey === groupSessionKey ? 'default' : job.sessionKey ?? 'default';
-    return job.status === 'running' && (state.roomId === 'all' || roomId === state.roomId);
+    return !job.conversationId && roomId === state.roomId;
   });
 }
 
@@ -481,6 +529,8 @@ function syncOverheat() {
 
 function canSteer() {
   const jobs = runningInRoom();
+  if (state.roomId === 'legacy') return false;
+  if (state.roomId.startsWith('conv:')) return jobs.length === 1;
   if (roomArgs().sessionKey !== undefined) return jobs.length > 0;
   return jobs.some((job) => job.sessionKey === state.snapshot.groupSessionKey)
     || state.snapshot.activeJobs.filter((job) => job.status === 'running').length === 1;
@@ -662,11 +712,17 @@ function fitTextarea() {
   input.style.height = `${Math.min(input.scrollHeight, 80)}px`;
 }
 
+function messageInRoom(message) {
+  if (state.roomId === 'all') return true;
+  if (state.roomId === 'legacy') return !message.conversationId;
+  return message.roomId === state.roomId;
+}
+
 function syncActionButtons() {
   for (const element of document.querySelectorAll('[data-lock]')) {
     element.disabled = !state.connected || state.actions.has(element.dataset.lock) || element.hasAttribute('data-unavailable');
   }
-  byId('clear-btn').disabled ||= !state.snapshot.chatMessages.some((message) => state.roomId === 'all' || message.roomId === state.roomId);
+  byId('clear-btn').disabled ||= !state.snapshot.chatMessages.some(messageInRoom);
   byId('bg-clear-btn').disabled ||= !state.snapshot.chatBackground.hasImage;
   byId('avatar-reset-btn').disabled ||= !AVATAR_ROLES.some((role) => state.snapshot.chatAvatars[role] !== null);
   bgSoftnessRange.disabled = !state.connected || state.actions.has('bg') || !state.snapshot.chatBackground.hasImage;
@@ -754,18 +810,45 @@ function isNearBottom() {
   return stream.scrollHeight - stream.scrollTop - stream.clientHeight <= 80;
 }
 
-function renderSnapshot() {
-  const { chatMessages, chatRooms, sessions, defaultCwd, knownWorkspaces, serverTime } = state.snapshot;
-  if (!chatRooms.some((room) => room.id === state.roomId)) state.roomId = 'all';
-  syncSelect('room-select', chatRooms.map(({ id, label, count }) => ({ value: id, label: `${label} (${count})` })), state.roomId);
+function ownRoomId() {
+  return state.boundConversationId ? `conv:${state.boundConversationId}` : 'all';
+}
 
+function selectRoom(roomId) {
+  state.roomId = roomId;
+  state.userPinnedRoom = roomId !== ownRoomId();
+  renderSnapshot();
+}
+
+function renderSnapshot() {
+  const { chatMessages, chatRooms, sessions, defaultCwd, knownWorkspaces, serverTime, legacyCount } = state.snapshot;
+  const convRooms = chatRooms.filter((room) => room.kind === 'conversation');
+  if (!chatRooms.some((room) => room.id === state.roomId)) {
+    if (convRooms.length) {
+      state.roomId = chatRooms.some((room) => room.id === ownRoomId()) ? ownRoomId() : 'all';
+      state.userPinnedRoom = false;
+    } else if (!state.userPinnedRoom && !state.boundConversationId) {
+      state.roomId = 'all';
+    }
+  }
+  const selectedRoom = chatRooms.find((room) => room.id === state.roomId);
+  const roomChanged = state.renderedRoomId !== state.roomId;
+  syncRoomSelect(chatRooms, convRooms);
+
+  const workspaceCwd = state.roomId.startsWith('conv:') ? selectedRoom?.cwd ?? defaultCwd : defaultCwd;
+  const workspaceValue = workspaceCwd ?? '';
+  if (roomChanged || workspaceInput.defaultValue !== workspaceValue) {
+    workspaceInput.defaultValue = workspaceValue;
+    workspaceInput.value = workspaceValue;
+  }
   const workspaceLabel = byId('workspace-label');
-  workspaceLabel.textContent = folderName(defaultCwd) || '设置工作区';
-  byId('workspace-toggle').title = defaultCwd ?? '设置工作区';
+  workspaceLabel.textContent = folderName(workspaceCwd) || '设置工作区';
+  byId('workspace-toggle').title = workspaceCwd ?? '设置工作区';
   syncSelect('workspace-select', [
     { value: '', label: '最近目录' },
     ...knownWorkspaces.map((cwd) => ({ value: cwd, label: folderName(cwd), title: cwd })),
   ], '');
+  syncHtml(byId('rooms-region'), renderRooms(convRooms, legacyCount));
   syncHtml(byId('sessions-region'), renderSessions(sessions));
   syncHtml(byId('avatar-settings'), AVATAR_ROLES.map((role) => `
     <div class="avatar-setting">${avatar(role, true)}<span>${AVATAR_NAMES[role]}</span></div>`).join(''));
@@ -773,11 +856,12 @@ function renderSnapshot() {
   const runningJobs = runningInRoom();
   byId('top-status').classList.toggle('running', runningJobs.length > 0);
   byId('top-status-text').textContent = runningJobs.length ? '施工中…' : '空闲';
-  const messages = state.roomId === 'all' ? chatMessages : chatMessages.filter((message) => message.roomId === state.roomId);
-  const roomChanged = state.renderedRoomId !== state.roomId;
+  const messages = chatMessages.filter(messageInRoom);
   const wasNearBottom = isNearBottom();
   const scrollTop = stream.scrollTop;
-  syncHtml(byId('chat-history'), renderHistory(messages) || (runningJobs.length ? '' : '<p class="chat-empty">还没有消息</p>'));
+  const emptyText = state.roomId.startsWith('conv:')
+    ? '当前对话还没有群聊消息，可以直接 @哈基米 或 @啥子龙 开始' : '还没有消息';
+  syncHtml(byId('chat-history'), renderHistory(messages) || (runningJobs.length ? '' : `<p class="chat-empty">${emptyText}</p>`));
   syncHtml(byId('live-jobs'), runningJobs.map(renderRunningJob).join(''));
   syncOverheat();
   if (roomChanged || wasNearBottom) scrollToBottom();
@@ -793,12 +877,32 @@ function renderSnapshot() {
   syncActionButtons();
 }
 
-function ingestSnapshot(result) {
+function ingestSnapshot(result, { fromToolResult = false } = {}) {
   const next = result.structuredContent;
-  if (next?.chatRooms && next.serverTime >= state.snapshot.serverTime) {
-    state.snapshot = next;
-    renderSnapshot();
+  if (!next?.chatRooms || (!fromToolResult && next.serverTime < state.snapshot.serverTime)) return;
+  let hostChanged = false;
+  if (next.hostConversationId) {
+    hostChanged = state.boundConversationId !== next.hostConversationId;
+    if (hostChanged) {
+      state.boundConversationId = next.hostConversationId;
+      state.userPinnedRoom = false;
+      state.roomId = ownRoomId();
+    }
+    if (!state.userPinnedRoom && next.boundRoomId) state.roomId = next.boundRoomId;
+  } else {
+    if (fromToolResult) {
+      if (next.activeConversationId) state.boundConversationId = next.activeConversationId;
+      if (!state.userPinnedRoom && next.boundRoomId) state.roomId = next.boundRoomId;
+    }
+    if (state.roomId === 'all' && !state.userPinnedRoom && next.boundRoomId && !state.boundConversationId) {
+      state.roomId = next.boundRoomId;
+      state.boundConversationId = next.activeConversationId;
+    }
   }
+  if (hostChanged || next.serverTime >= state.snapshot.serverTime || !state.snapshot.chatRooms.some(({ id }) => id === state.roomId)) {
+    state.snapshot = next;
+  }
+  renderSnapshot();
 }
 
 async function callTool(name, args) {
@@ -827,8 +931,11 @@ async function performAction(key, action) {
 }
 
 function roomArgs(roomId = state.roomId) {
-  if (roomId === 'all') return {};
+  if (roomId === 'all' || roomId === 'legacy') return {};
   const room = state.snapshot.chatRooms.find((item) => item.id === roomId);
+  if (roomId.startsWith('conv:')) {
+    return { conversationId: roomId.slice(5), ...(room?.cwd ? { cwd: room.cwd } : {}) };
+  }
   const isSession = roomId !== 'default' || state.snapshot.sessions.some((session) => session.sessionKey === roomId);
   return {
     ...(isSession ? { sessionKey: roomId } : {}),
@@ -841,7 +948,8 @@ async function sendToGemini(text, context, onPosted, quote = null) {
     setBanner('error', '当前视图不支持直接唤醒哈基米，请在右侧边栏打开');
     return;
   }
-  await callTool('chat_post', { text, target: 'gemini', ...context, ...quoteArgs(quote) });
+  const conversationId = context.conversationId ?? (state.roomId.startsWith('conv:') ? state.roomId.slice(5) : undefined);
+  await callTool('chat_post', { text, target: 'gemini', ...context, ...(conversationId ? { conversationId } : {}), ...quoteArgs(quote) });
   onPosted();
   scrollToBottom();
   let result;
@@ -927,6 +1035,7 @@ function reviewResult(message) {
   void performAction('send', () => sendToGemini(text, {
     sessionKey: message.roomId === 'default' && message.sessionKey !== 'default' ? undefined : message.sessionKey ?? undefined,
     cwd: message.cwd ?? undefined,
+    conversationId: message.conversationId ?? undefined,
   }, () => {}));
 }
 
@@ -982,7 +1091,8 @@ async function refreshSnapshot(manual = false) {
   state.pollInFlight = true;
   refresh.disabled = true;
   try {
-    await callTool('snapshot', {});
+    const { boundConversationId, snapshot } = state;
+    await callTool('snapshot', !snapshot.hostConversationId && boundConversationId ? { conversationId: boundConversationId } : {});
     if (manual) setBanner('', '');
   } catch (error) {
     setBanner('error', `刷新失败：${error.message}`);
@@ -999,15 +1109,12 @@ function syncPollTimer() {
   }
 }
 
-byId('room-select').addEventListener('change', (event) => {
-  state.roomId = event.target.value;
-  renderSnapshot();
-});
+byId('room-select').addEventListener('change', (event) => selectRoom(event.target.value));
 byId('workspace-toggle').addEventListener('click', () => {
   drawer.hidden = !drawer.hidden;
   byId('workspace-toggle').setAttribute('aria-expanded', !drawer.hidden);
   if (!drawer.hidden) {
-    workspaceInput.value = state.snapshot.defaultCwd ?? '';
+    workspaceInput.value = workspaceInput.defaultValue;
     workspaceInput.focus();
   }
 });
@@ -1018,7 +1125,7 @@ byId('workspace-form').addEventListener('submit', (event) => {
   event.preventDefault();
   void performAction('cwd', async () => {
     const result = await callTool('set_cwd', { cwd: workspaceInput.value.trim() });
-    workspaceInput.value = state.snapshot.defaultCwd;
+    workspaceInput.value = workspaceInput.defaultValue;
     setBanner('ok', toolText(result));
   });
 });
@@ -1091,11 +1198,17 @@ byId('avatar-reset-btn').addEventListener('click', () => {
 });
 byId('new-topic-btn').addEventListener('click', () => startNewTopic());
 byId('refresh-btn').addEventListener('click', () => void refreshSnapshot(true));
-byId('clear-btn').addEventListener('click', () => {
+function clearChat(args) {
   void performAction('clear', async () => {
-    const result = await callTool('clear_chat', { roomId: state.roomId });
+    const result = await callTool('clear_chat', args);
     setBanner('ok', toolText(result));
   });
+}
+
+byId('clear-btn').addEventListener('click', () => {
+  const { roomId } = state;
+  if (roomId === 'legacy') clearChat({ clearLegacy: true });
+  else clearChat(roomId.startsWith('conv:') ? { conversationId: roomId.slice(5) } : { roomId });
 });
 byId('target-gemini').addEventListener('click', () => selectRecipient('gemini'));
 byId('target-codex').addEventListener('click', () => selectRecipient('codex'));
@@ -1255,6 +1368,23 @@ stream.addEventListener('dblclick', (event) => {
   else interact.whip({ ...target, isRunning: runningInRoom().length > 0 });
 });
 drawer.addEventListener('click', (event) => {
+  const roomButton = event.target.closest('[data-switch-room], [data-clear-room], [data-clear-legacy], [data-delete-conv]');
+  if (roomButton) {
+    const { switchRoom, clearRoom, clearLegacy, deleteConv, lock } = roomButton.dataset;
+    if (switchRoom !== undefined) selectRoom(switchRoom);
+    else if (clearRoom !== undefined) clearChat({ conversationId: clearRoom });
+    else if (clearLegacy !== undefined) clearChat({ clearLegacy: true });
+    else {
+      void performAction(lock, async () => {
+        const result = await callTool('clear_chat', { conversationId: deleteConv, deleteConversation: true });
+        if (state.roomId === `conv:${deleteConv}` && deleteConv !== state.snapshot.hostConversationId) {
+          selectRoom(state.snapshot.hostConversationId ? ownRoomId() : 'all');
+        }
+        setBanner('ok', toolText(result));
+      });
+    }
+    return;
+  }
   const avatarButton = event.target.closest('[data-avatar-role]');
   if (avatarButton) {
     avatarFileInput.dataset.role = avatarButton.dataset.avatarRole;
@@ -1271,7 +1401,7 @@ drawer.addEventListener('click', (event) => {
   });
 });
 
-app.ontoolresult = ingestSnapshot;
+app.ontoolresult = (result) => ingestSnapshot(result, { fromToolResult: true });
 app.onhostcontextchanged = applyHostContext;
 
 async function boot() {

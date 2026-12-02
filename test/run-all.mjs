@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -1709,6 +1709,7 @@ await test('9c. Group chat persistence, dispatch, direct send, auto-claim, quote
       ['gemini', '哈基米', 'review', '按接口契约验收。', room, 'all']);
     assert.deepEqual(JSON.parse(readFileSync(chatFile, 'utf8')), {
       version: 1, defaultCwd: initial.defaultCwd, messages: initial.chatMessages,
+      conversations: {}, activeConversationId: null,
     });
     assert.deepEqual(initial.knownWorkspaces, [initial.defaultCwd]);
 
@@ -1905,6 +1906,306 @@ await test('9c. Group chat persistence, dispatch, direct send, auto-claim, quote
     rmSync(backgroundFile);
     assert.deepEqual((await call(restarted, 'app_snapshot')).chatBackground, defaultBackground);
     assert.deepEqual((await call(restarted, 'app_snapshot', { includeBackground: true })).chatBackgroundData, { ...defaultBackground, dataUrl: null });
+  } finally {
+    await restarted.stop();
+  }
+});
+
+await test('9d. Antigravity conversation hooks, user mirroring, room binding and isolation', async () => {
+  const cwd = path.join(TEST_WORK_DIR, 'case9d');
+  const nestedCwd = path.join(cwd, 'nested');
+  mkdirSync(nestedCwd, { recursive: true });
+  const hook = path.join(PLUGIN_ROOT, 'hooks', 'sync-antigravity.mjs');
+  const handler = { type: 'command', command: 'node ./hooks/sync-antigravity.mjs', timeout: 5 };
+  assert.deepEqual(JSON.parse(readFileSync(path.join(PLUGIN_ROOT, 'hooks.json'), 'utf8')), {
+    'codex-subagent-chat-sync': {
+      SessionStart: [handler],
+      PreInvocation: [handler],
+      PostToolUse: [{ matcher: '.*codex.*|call_mcp_tool', hooks: [handler] }],
+    },
+  });
+  const eventsPath = path.join(cwd, 'ag-sync-events.jsonl');
+  const chatPath = path.join(cwd, 'history.json');
+  writeFileSync(chatPath, JSON.stringify({ version: 1, defaultCwd: null, messages: [] }));
+  const env = {
+    CODEX_SYNC_EVENTS_PATH: `  ${eventsPath}  `,
+    CODEX_CHAT_STORE_PATH: chatPath,
+    CODEX_SESSION_STORE_PATH: path.join(cwd, 'sessions.json'),
+    CODEX_WRAPPER_PATH: MOCK_WRAPPER,
+    MOCK_CODEX_STATE_DIR: path.join(cwd, 'mock'),
+    CODEX_WARM_IDLE_MS: '0',
+    ANTIGRAVITY_LS_ADDRESS: '',
+    ANTIGRAVITY_CSRF_TOKEN: '',
+  };
+  const idA = 'sample-antigravity-a';
+  const idB = 'sample-antigravity-b';
+  const roomA = `conv:${idA}`;
+  const roomB = `conv:${idB}`;
+  const hostMeta = (id) => ({ 'antigravity.google/conversation_id': id });
+  const freshId = 'conv-brand-new';
+  const freshRoom = {
+    id: `conv:${freshId}`, label: '当前对话', kind: 'conversation', conversationId: freshId,
+    isCurrent: true, cwd: null, count: 0, running: false,
+  };
+  const runHook = (input) => {
+    const result = spawnSync(process.execPath, [hook], {
+      cwd: PLUGIN_ROOT, env: { ...process.env, ...env }, input, encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(result.status, 0, result.stderr || result.error?.message);
+    assert.equal(result.stdout, '{}\n');
+  };
+  const fire = (hookEventName, conversationId, args = {}) => runHook(JSON.stringify({
+    hookEventName, conversationId, workspacePaths: [cwd], ...args,
+  }));
+  const logEvents = () => readFileSync(eventsPath, 'utf8').trim().split('\n').map(JSON.parse);
+  const transcriptPath = path.join(cwd, 'transcript.jsonl');
+  const imagePath = path.join(cwd, '主窗口 截图.png');
+  writeFileSync(imagePath, Buffer.from(PNG_1X1_BASE64, 'base64'));
+  writeFileSync(transcriptPath, JSON.stringify({ type: 'ASSISTANT', content: 'a'.repeat(140 * 1024) }) + '\n');
+  const createdAt = new Date().toISOString();
+  const addInput = (step_index, content, media = [], source = 'USER_EXPLICIT') =>
+    appendFileSync(transcriptPath, JSON.stringify({ type: 'USER_INPUT', source, step_index, content, media, created_at: createdAt }) + '\n');
+
+  runHook('invalid JSON');
+  assert.equal(existsSync(eventsPath), false);
+  const srv = startMcpServer(env);
+  const call = async (server, name, args = {}, meta) => {
+    const result = await server.callTool(name, args, meta);
+    assert.ok(!result.isError, toolText(result));
+    return result.structuredContent;
+  };
+  const snapshot = (args = {}, meta) => call(srv, 'app_snapshot', args, meta);
+  const startJob = async (sessionKey, meta) => {
+    const response = await srv.callTool('subagent_codex', {
+      cwd, sessionKey, description: 'Conversation job',
+      prompt: JSON.stringify({ mode: 'wait_for_steer', maxWaitMs: 30000 }), waitMs: 1000,
+    }, meta);
+    assert.ok(!response.isError, toolText(response));
+    const running = JSON.parse(toolText(response));
+    assert.equal(running.status, 'running');
+    assert.doesNotMatch(toolText(response), /liveNotes/);
+    return running.jobId;
+  };
+  try {
+    const { tools } = await srv.request('tools/list', {});
+    assert.equal(tools.length, 14);
+    const scopedTools = [
+      'subagent_codex_monitor', 'subagent_codex_chat', 'app_snapshot',
+      'app_chat_post', 'app_send_codex', 'app_clear_chat', 'app_close',
+    ];
+    for (const { name, inputSchema } of tools) {
+      assert.ok(`mcp_codex-subagent_codex-subagent_${name}`.length <= 64);
+      assert.doesNotMatch(JSON.stringify(inputSchema), /"(?:minimum|maximum|maxItems)"\s*:|"type"\s*:\s*\[/);
+      if (scopedTools.includes(name)) {
+        assert.equal(inputSchema.properties.conversationId.type, 'string');
+        const required = Object.fromEntries((inputSchema.required ?? []).map((key) => [key, 'example']));
+        const invalid = await srv.callTool(name, { ...required, conversationId: 'a'.repeat(129) });
+        assert.equal(invalid.isError, true);
+        assert.match(toolText(invalid), /conversationId.*128/);
+      }
+      if (name === 'app_clear_chat') {
+        assert.equal(inputSchema.properties.clearLegacy.type, 'boolean');
+        assert.equal(inputSchema.properties.deleteConversation.type, 'boolean');
+      }
+    }
+
+    const posted = await call(srv, 'app_chat_post', { text: '侧栏原消息', quoteSender: '哈基米', quoteText: '引用\n第二行' });
+    const postedId = posted.chatMessages[0].id;
+    assert.equal(posted.activeConversationId, null);
+    assert.equal(posted.chatMessages[0].roomId, 'default');
+    for (const sessionKey of ['older-session', 'another-old-session']) {
+      await call(srv, 'app_chat_post', { text: sessionKey, sessionKey });
+    }
+    const jobA = await startJob('alpha-primary');
+
+    fire('SessionStart', idA);
+    addInput(12, '<USER_REQUEST>\r\n主窗口消息 A\r\n</USER_REQUEST>\n<ADDITIONAL_METADATA>hidden', [
+      { mime_type: 'image/png', uri: pathToFileURL(imagePath).href },
+      { mime_type: 'image/png', uri: path.join(cwd, 'missing.png') },
+    ]);
+    addInput(13, 'Ignore hidden context', [], 'SYSTEM');
+    appendFileSync(transcriptPath, '{partial\n');
+    fire('PreInvocation', idA, { transcriptPath, invocationNum: 1 });
+    fire('PreInvocation', idA, { transcriptPath, invocationNum: 2 });
+    addInput(14, '/compact');
+    fire('PreInvocation', idA, { transcriptPath });
+    addInput(15, '[研发群消息] [引用 哈基米: 引用\n第二行]\n侧栏原消息');
+    fire('PreInvocation', idA, { transcriptPath });
+    fire('PostToolUse', idA, { toolCall: { name: 'call_mcp_tool', args: {
+      ToolName: 'subagent_codex', Arguments: { sessionKey: 'alpha-primary' },
+    } } });
+    fire('PostToolUse', idA, { toolCall: { name: 'mcp_codex_subagent_codex', args: { sessionKey: 'alpha-secondary' } } });
+    const firstEvents = logEvents();
+    assert.deepEqual(firstEvents.map(({ type }) => type), [
+      'conversation_meta', 'user_message', 'bind_sidebar_message', 'tool_context', 'tool_context',
+    ]);
+    const mirroredEvent = firstEvents[1];
+    assert.deepEqual({
+      text: mirroredEvent.text, cwd: mirroredEvent.cwd, externalId: mirroredEvent.externalId,
+      images: mirroredEvent.images, createdAt: mirroredEvent.createdAt,
+    }, {
+      text: '主窗口消息 A', cwd, externalId: `${idA}:step:12`, images: [{ name: path.basename(imagePath), path: imagePath }], createdAt,
+    });
+    assert.equal(firstEvents[2].text, '[引用 哈基米: 引用\n第二行]\n侧栏原消息');
+    assert.deepEqual(firstEvents.slice(3).map(({ toolName, sessionKey }) => [toolName, sessionKey]), [
+      ['subagent_codex', 'alpha-primary'], ['mcp_codex_subagent_codex', 'alpha-secondary'],
+    ]);
+    const snapA = await snapshot();
+    assert.equal(snapA.boundRoomId, roomA);
+    assert.deepEqual(snapA.chatRooms.map(({ id }) => id), ['all', roomA, 'legacy']);
+    assert.equal(snapA.chatRooms[1].label, 'case9d · 主窗口消息 A');
+    assert.equal(snapA.chatRooms[1].count, 3);
+    assert.equal(snapA.chatRooms[1].running, true);
+    assert.equal(snapA.chatMessages.find(({ id }) => id === postedId).roomId, roomA);
+    assert.equal(snapA.chatMessages.find(({ jobId }) => jobId === jobA).roomId, roomA);
+    assert.equal(snapA.activeJobs.find(({ jobId }) => jobId === jobA).conversationId, idA);
+    assert.equal(snapA.legacyCount, 2);
+    assert.deepEqual(snapA.chatRooms[2], {
+      id: 'legacy', label: '历史归档', kind: 'legacy', cwd: null, count: 2, running: false,
+    });
+    assert.deepEqual(snapA.chatMessages.filter(({ conversationId }) => !conversationId)
+      .map(({ sessionKey }) => sessionKey), ['older-session', 'another-old-session']);
+    for (const tool of ['app_snapshot', 'subagent_codex_monitor']) {
+      const fresh = await call(srv, tool, tool === 'subagent_codex_monitor' ? { cwd } : {}, hostMeta(`  ${freshId}  `));
+      assert.equal(fresh.hostConversationId, freshId);
+      assert.equal(fresh.activeConversationId, freshId);
+      assert.equal(fresh.boundRoomId, freshRoom.id);
+      assert.deepEqual(fresh.chatRooms[1], freshRoom);
+      assert.equal(fresh.chatRooms.find(({ id }) => id === roomA).isCurrent, false);
+      assert.ok(fresh.chatMessages.some(({ roomId }) => roomId === roomA));
+      assert.ok(fresh.conversations.every(({ id }) => id !== freshId));
+    }
+    for (const invalidId of ['', '  ', 123, 'x'.repeat(129)]) {
+      const fallbackSnapshot = await snapshot({}, hostMeta(invalidId));
+      assert.equal(fallbackSnapshot.hostConversationId, null);
+      assert.equal(fallbackSnapshot.boundRoomId, roomA);
+    }
+
+    fire('SessionStart', idB, { cwd: nestedCwd });
+    const fallback = { cwd: nestedCwd, transcriptPath: path.join(cwd, 'missing.jsonl'), lastUserInput: '主窗口消息 B<CONTEXT_SUMMARY>hidden', initialNumSteps: 7 };
+    fire('PreInvocation', idB, { ...fallback, invocationNum: 2 });
+    fire('PreInvocation', idB, { ...fallback, invocationNum: 1 });
+    const lastEvent = logEvents().at(-1);
+    assert.match(lastEvent.externalId, new RegExp(`^${idB}:turn:7:[0-9a-f]+$`));
+    assert.equal(lastEvent.text, '主窗口消息 B');
+    const snapB = await snapshot();
+    assert.equal(snapB.boundRoomId, roomB);
+    assert.deepEqual(snapB.chatRooms.map(({ id, label, count }) => [id, label, count]), [
+      ['all', '全部消息', 6], [roomB, 'nested · 主窗口消息 B', 1], [roomA, 'case9d · 主窗口消息 A', 3], ['legacy', '历史归档', 2],
+    ]);
+    const locked = await call(srv, 'subagent_codex_monitor', { conversationId: `  ${idA}  ` });
+    assert.equal(locked.activeConversationId, idA);
+    assert.equal(locked.boundRoomId, roomA);
+    assert.ok(locked.activeJobs.every((job) => !Object.hasOwn(job, 'liveNotes')));
+    assert.equal((await snapshot({ conversationId: idA })).boundRoomId, roomA);
+    const explicit = await snapshot({ conversationId: idA }, hostMeta(idB));
+    assert.equal(explicit.hostConversationId, idB);
+    assert.equal(explicit.boundRoomId, roomA);
+    assert.equal(explicit.chatRooms[1].id, roomA);
+    assert.equal(explicit.chatRooms.find(({ id }) => id === roomB).isCurrent, true);
+    assert.equal((await snapshot()).boundRoomId, roomB);
+
+    // Check byte offsets across a corrupt row and an incomplete multibyte line.
+    const extra = { ...lastEvent, externalId: `${idB}:step:20`, text: '增量消息' };
+    const bytes = Buffer.from(JSON.stringify(extra) + '\n', 'utf8');
+    const split = bytes.indexOf(Buffer.from('增')) + 1;
+    appendFileSync(eventsPath, '{corrupt}\n');
+    appendFileSync(eventsPath, bytes.subarray(0, split));
+    assert.equal((await snapshot()).chatMessages.length, 6);
+    appendFileSync(eventsPath, bytes.subarray(split));
+    appendFileSync(eventsPath, JSON.stringify(mirroredEvent) + '\n');
+    const ingested = await snapshot();
+    assert.equal(ingested.chatMessages.length, 7);
+    assert.equal(ingested.chatMessages.find(({ text }) => text === '增量消息').roomId, roomB);
+    assert.equal(ingested.chatMessages.filter(({ externalId }) => externalId === mirroredEvent.externalId).length, 1);
+
+    const direct = await call(srv, 'app_send_codex', {
+      cwd, text: JSON.stringify({ mode: 'wait_for_steer', maxWaitMs: 30000 }),
+    }, hostMeta(idB));
+    assert.equal(direct.hostConversationId, idB);
+    const jobB = direct.activeJobs.find((job) => job.conversationId === idB);
+    assert.ok(jobB, 'A direct send in B must start its own job while A is running');
+    const jobA2 = await startJob('alpha-secondary');
+    const running = await snapshot();
+    const byRoom = (items, room) => items.filter(({ roomId }) => roomId === room);
+    assert.deepEqual(byRoom(running.activeJobs, roomA).map(({ jobId }) => jobId), [jobA, jobA2]);
+    assert.deepEqual(byRoom(running.activeJobs, roomB).map(({ jobId }) => jobId), [jobB.jobId]);
+    assert.deepEqual(running.conversations.find(({ id }) => id === idA).sessionKeys, ['alpha-primary', 'alpha-secondary']);
+    assert.ok(!running.chatRooms.some(({ id }) => ['alpha-primary', 'alpha-secondary', jobB.sessionKey].includes(id)));
+    assert.deepEqual(byRoom(running.chatMessages, roomA).filter(({ kind }) => kind === 'dispatch').map(({ sessionKey }) => sessionKey),
+      ['alpha-primary', 'alpha-secondary']);
+    assert.equal(byRoom(direct.chatMessages, roomB).at(-1).sessionKey, jobB.sessionKey);
+
+    const reply = await call(srv, 'subagent_codex_chat', { message: 'Reply A', sessionKey: 'alpha-primary', cwd: nestedCwd });
+    assert.equal(reply.chatMessages.at(-1).roomId, roomA);
+    const sidebar = await call(srv, 'app_chat_post', { text: 'Side pane B' }, hostMeta(idB));
+    assert.equal(sidebar.hostConversationId, idB);
+    assert.equal(sidebar.chatMessages.at(-1).roomId, roomB);
+    fire('PreInvocation', idB, { lastUserInput: '[研发群消息] Side pane B' });
+    assert.equal((await snapshot()).chatMessages.filter(({ text }) => text === 'Side pane B').length, 1);
+    await call(srv, 'subagent_codex_wait', { jobId: jobA2, steer: 'Stay in room A', waitMs: 5000 });
+    for (const jobId of [jobA, jobB.jobId]) await call(srv, 'app_cancel', { jobId });
+    const completed = await snapshot();
+    assert.equal(completed.chatMessages.find(({ kind }) => kind === 'steer').roomId, roomA);
+    assert.equal(byRoom(completed.chatMessages, roomA).filter(({ kind }) => kind === 'result').length, 2);
+    assert.equal(byRoom(completed.chatMessages, roomB).filter(({ kind }) => kind === 'result').length, 1);
+    const topic = await call(srv, 'app_close', { newTopic: true }, hostMeta(idB));
+    assert.equal(topic.hostConversationId, idB);
+    assert.equal(topic.chatMessages.at(-1).roomId, roomB);
+    const cleared = await call(srv, 'app_clear_chat', { conversationId: idB });
+    assert.equal(byRoom(cleared.chatMessages, roomB).length, 0);
+    assert.ok(byRoom(cleared.chatMessages, roomA).length > 0);
+
+    const freshJobId = await startJob('host-only', hostMeta(freshId));
+    const runningFresh = await snapshot({}, hostMeta(freshId));
+    const freshJob = runningFresh.activeJobs.find(({ jobId }) => jobId === freshJobId);
+    assert.equal(freshJob.conversationId, freshId);
+    assert.equal(freshJob.roomId, freshRoom.id);
+    assert.equal(runningFresh.chatRooms[1].running, true);
+    const blocked = await srv.callTool('app_clear_chat', {
+      conversationId: freshId, deleteConversation: true,
+    }, hostMeta(idA));
+    assert.equal(blocked.isError, true);
+    assert.equal(toolText(blocked), '该对话有任务正在运行，请先等待完成或取消后再删除。');
+    assert.equal(blocked.structuredContent.hostConversationId, idA);
+    await call(srv, 'subagent_codex_wait', { jobId: freshJobId, steer: 'Finish in the host room', waitMs: 5000 }, hostMeta(freshId));
+    const freshMessages = (await snapshot()).chatMessages.filter(({ jobId }) => jobId === freshJobId);
+    assert.deepEqual(freshMessages.map(({ kind }) => kind), ['dispatch', 'steer', 'result']);
+    assert.ok(freshMessages.every(({ conversationId, roomId }) => conversationId === freshId && roomId === freshRoom.id));
+    const missingId = await srv.callTool('app_clear_chat', { deleteConversation: true }, hostMeta(idA));
+    assert.equal(missingId.isError, true);
+    const repopulated = await call(srv, 'subagent_codex_chat', { message: 'Delete this B message', sessionKey: 'alpha-primary', cwd }, hostMeta(idB));
+    assert.equal(repopulated.hostConversationId, idB);
+    assert.equal(repopulated.chatMessages.at(-1).roomId, roomB);
+    const noLegacy = await call(srv, 'app_clear_chat', { clearLegacy: true }, hostMeta(idA));
+    assert.equal(noLegacy.hostConversationId, idA);
+    assert.equal(noLegacy.boundRoomId, roomA);
+    assert.equal(noLegacy.legacyCount, 0);
+    assert.ok(!noLegacy.chatRooms.some(({ id }) => id === 'legacy'));
+    assert.deepEqual(noLegacy.chatMessages, repopulated.chatMessages.filter(({ conversationId }) => conversationId));
+    assert.deepEqual(noLegacy.conversations, repopulated.conversations);
+    const deletedB = await call(srv, 'app_clear_chat', { conversationId: idB, deleteConversation: true }, hostMeta(idA));
+    assert.equal(deletedB.hostConversationId, idA);
+    assert.ok(!deletedB.chatRooms.some(({ id }) => id === roomB));
+    assert.ok(!deletedB.conversations.some(({ id }) => id === idB));
+    assert.deepEqual(deletedB.chatMessages, noLegacy.chatMessages.filter(({ roomId }) => roomId !== roomB));
+    assert.equal((await snapshot()).activeConversationId, freshId);
+  } finally {
+    await srv.stop();
+  }
+
+  const restarted = startMcpServer(env);
+  try {
+    const snapshot = await call(restarted, 'app_snapshot');
+    assert.equal(snapshot.chatMessages.filter(({ roomId }) => roomId === roomB).length, 0);
+    assert.ok(!snapshot.conversations.some(({ id }) => id === idB));
+    assert.equal(snapshot.activeConversationId, freshId);
+    assert.equal(snapshot.legacyCount, 0);
+    assert.equal(snapshot.chatMessages.filter(({ externalId }) => externalId === `${idA}:step:12`).length, 1);
+    writeFileSync(eventsPath, JSON.stringify({ type: 'conversation_meta', conversationId: idB, title: 'Fresh title', cwd }) + '\n');
+    const rotated = await call(restarted, 'app_snapshot');
+    assert.equal(rotated.boundRoomId, roomB);
+    assert.equal(rotated.chatRooms.find(({ id }) => id === roomB).label, 'Fresh title');
   } finally {
     await restarted.stop();
   }

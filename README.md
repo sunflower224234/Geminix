@@ -29,7 +29,10 @@
 - **三方同屏协作**：直接通过 `subagent_codex_monitor` 在 Antigravity 右侧边栏打开 **「Codex 研发群」**。
   - **默认 `@哈基米`**：不带 `@` 直接发消息默认唤醒 Antigravity 主对话，哈基米的回复自动同步回群里。
   - **直连 `@啥子龙`**：切换收件人或单击头像直接给 Codex 派单、多轮追问；任务运行中发消息会自动转为 **中途纠偏（`steer`）**。
-- **房间切换与连续记忆**：按工作区自动维护默认群聊会话记忆，支持在顶部切换「全部消息 / 默认群聊 / 独立持久会话」，抽屉内一键 **新开话题** 重置上下文。
+- **反重力对话级自动分房与消息镜像**：
+  - 自动读取宿主 `_meta["antigravity.google/conversation_id"]`，打开哪个反重力对话窗口，侧边栏就**自动跳到对应对话的独立群聊**（全新空白对话也会自动建好专属空房，绝不串台）；同一对话下的多个 Codex `sessionKey` 统一归并到该对话房间内。
+  - 通过原生插件生命周期 Hook（`hooks.json` + `hooks/sync-antigravity.mjs`，纯只读观测、零权限干扰）自动将你在 Antigravity 主聊天框发出的消息与附带截图镜像到对应群聊，并与侧边栏消息自动去重，同时同步 Antigravity 真实对话标题。
+- **清爽房间分组与抽屉对话管理**：顶栏下拉框按「当前对话 / 其他对话 / 汇总与归档」分组展示，旧版无归属碎片记录自动折叠为单个 **历史归档** 入口；抽屉内内置 **对话管理**，支持对单个对话一键切换、清空、删除，以及一键清理历史归档、**新开话题** 重置上下文。
 - **模型 & 推理强度实时联动**：底部快捷下拉框实时切换后续 Codex 任务的默认模型与推理强度，未覆盖时自动跟随 `~/.codex/config.toml`。
 
 ### 2. 透明施工过程与验收闭环
@@ -77,7 +80,7 @@
      git clone https://github.com/sunflower224234/Geminix.git ~/.gemini/config/plugins/codex-subagent
      ```
 2. *（可选）* 编辑 `mcp_config.json` 调整默认等待窗口（`CODEX_DEFAULT_WAIT_MS`，默认 `45000`）、温池空闲时间（`CODEX_WARM_IDLE_MS`，默认 `180000`）或代理环境变量（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`）。
-3. 在 Antigravity 中重载插件 / 刷新 MCP 服务，即可启用 `codex-subagent` 服务与配套技能 `skills/codex-subagent/SKILL.md`。
+3. 在 Antigravity 中重载插件 / 刷新 MCP 服务，即可自动启用 `codex-subagent` 服务、插件生命周期钩子 `hooks.json` 与配套技能 `skills/codex-subagent/SKILL.md`。
 4. 在对话中让哈基米打开 **Codex 研发群**（调用 `subagent_codex_monitor`），或直接从 Antigravity 侧边栏入口打开即可开始群聊协作。
 
 ---
@@ -122,7 +125,7 @@ npm install
 # 重新打包侧边栏单文件 MCP App UI（ui/monitor.html，体积上限 < 1 MiB）
 npm run build:ui
 
-# 运行 16 项离线单元测试、协议并发与 MCP App 回归测试（无需联网）
+# 运行 17 项离线单元测试、协议并发、Hook 同步与 MCP App 回归测试（无需联网）
 npm run test:unit
 
 # 运行完整自动化测试（含真实 Codex E2E，需要本机已登录 Codex）
@@ -133,17 +136,18 @@ npm test
 
 ## 与上游仓库的主要差异
 
-本项目的底层 `@openai/codex app-server` JSON-RPC 协议引擎与会话存储基于 [`Kiraliang954321/antigravity-codex-subagent`](https://github.com/Kiraliang954321/antigravity-codex-subagent) 演进而来，在此基础上进行了大幅扩展（17 个文件改动，新增约 5,000 行前后端源码与测试），将其从**纯无界面子代理工具**升级为**可视化三方研发群协作插件**：
+本项目的底层 `@openai/codex app-server` JSON-RPC 协议引擎与会话存储基于 [`Kiraliang954321/antigravity-codex-subagent`](https://github.com/Kiraliang954321/antigravity-codex-subagent) 演进而来，在此基础上进行了大幅扩展，将其从**纯无界面子代理工具**升级为**可视化三方研发群协作插件**：
 
 | 维度 | 上游 `antigravity-codex-subagent` | Geminix（本仓库） |
 | :--- | :--- | :--- |
 | **交互形态** | 无界面 MCP 工具，仅在主对话中通过工具调用交互 | 内置微信式三方协作群聊 MCP App（`ui/monitor.html` + `esbuild` 打包链） |
+| **对话隔离与消息同步** | 无多对话同步能力 | 读取宿主 `_meta["antigravity.google/conversation_id"]` 按反重力对话窗口自动分房跳转；内置 `hooks.json` 实时镜像主聊天框用户消息与截图，抽屉支持对话切换/清空/删除与历史归档清理 |
 | **MCP 工具体系** | 3 个基础工具（`subagent_codex` / `wait` / `list_sessions`） | 扩展至 14 个工具（新增 `monitor`、`chat` 与 9 个 `app_*` 侧边栏交互工具，含 `<= 64` 字符前缀校验） |
 | **消息与进度可视化** | 仅向模型返回 JSON 遥测摘要 | 持久化群聊记录（`mcp/chat-store.mjs`）、实时进度列表 `liveNotes`、可点击文件 Diff 卡片、一键 `@哈基米验收` |
 | **实用效率体验** | 无 UI 输入能力 | 微信式引用回复（含 `Esc` 取消）、悬停复制、`/` 快捷指令菜单、`Ctrl+V` 贴图发给 Codex、XSS 安全 Markdown + 代码复制 |
 | **个性化与彩蛋** | 无 | 自定义聊天背景 + 实时柔化滑块、抽屉热换三方头像、鞭策啥子龙 +「🔥 红温中」状态、双击哈基米摸猫耳/投喂 |
 | **Windows 兼容性** | 依赖 npm `@openai/codex` 路径解析 | 新增 Windows 原生 Codex 客户端 `codex.exe` 自动探测，移除本机硬编码路径 |
-| **协作规范与测试** | 14 项基础协议测试 | 升级 4 阶段防跑偏三方协作 `SKILL.md`，扩充至 **16 项自动化单测**（新增 MCP App、群聊、引用、头像与隐私边界覆盖） |
+| **协作规范与测试** | 14 项基础协议测试 | 升级 4 阶段防跑偏三方协作 `SKILL.md`，扩充至 **17 项自动化单测**（新增 MCP App、群聊、引用、头像、隐私边界与 Hook 分对话隔离覆盖） |
 
 ---
 

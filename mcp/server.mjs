@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -67,6 +67,7 @@ const MAX_CHAT_BACKGROUND_BYTES = 700 * 1024;
 const MAX_CHAT_AVATAR_BYTES = 200 * 1024;
 const CHAT_AVATAR_ROLES = ['gemini', 'codex', 'user'];
 const CHAT_AVATAR_FORMAT = /^(png|jpeg|jpg|webp|gif)$/;
+const CONVERSATION_ID_SCHEMA = { type: 'string', description: 'Antigravity conversation ID for the group chat room.' };
 const DEFAULT_CHAT_BACKGROUND = Object.freeze({
   version: 1, hasImage: false, filename: null, mimeType: null, softness: 35, revision: null,
 });
@@ -238,7 +239,7 @@ const MONITOR_TOOL = Object.freeze({
   inputSchema: {
     type: 'object',
     additionalProperties: false,
-    properties: { cwd: { type: 'string' } },
+    properties: { cwd: { type: 'string' }, conversationId: CONVERSATION_ID_SCHEMA },
   },
   _meta: {
     ui: { resourceUri: MONITOR_RESOURCE_URI },
@@ -257,6 +258,7 @@ const APP_SNAPSHOT_TOOL = Object.freeze({
     properties: {
       includeBackground: { type: 'boolean' },
       includeAvatars: { type: 'boolean' },
+      conversationId: CONVERSATION_ID_SCHEMA,
     },
   },
   _meta: {
@@ -308,6 +310,7 @@ const APP_CLOSE_SESSION_TOOL = Object.freeze({
       sessionKey: { type: 'string' },
       threadId: { type: 'string' },
       newTopic: { type: 'boolean' },
+      conversationId: CONVERSATION_ID_SCHEMA,
     },
   },
   _meta: {
@@ -350,6 +353,7 @@ const CHAT_TOOL = {
       target: { type: 'string', enum: ['user', 'codex', 'all'], default: 'all' },
       sessionKey: { type: 'string' },
       cwd: { type: 'string' },
+      conversationId: CONVERSATION_ID_SCHEMA,
     },
   },
 };
@@ -370,6 +374,7 @@ const APP_CHAT_POST_TOOL = appChatTool('chat_post', 'Post a user message to the 
   target: { type: 'string', enum: ['gemini', 'codex', 'all'], default: 'gemini' },
   sessionKey: { type: 'string' },
   cwd: { type: 'string' },
+  conversationId: CONVERSATION_ID_SCHEMA,
 }, ['text']);
 
 const APP_SEND_CODEX_TOOL = appChatTool('send_codex', 'Send a user message (with optional local images or base64 screenshots) to Codex or steer its active turn.', {
@@ -393,11 +398,13 @@ const APP_SEND_CODEX_TOOL = appChatTool('send_codex', 'Send a user message (with
   sessionKey: { type: 'string' },
   sandbox: { type: 'string', enum: ['read-only', 'workspace-write'], default: 'workspace-write' },
   description: { type: 'string' },
+  conversationId: CONVERSATION_ID_SCHEMA,
 });
 
 const APP_NEW_TOPIC_TOOL = appChatTool('new_topic', 'Start a new topic by closing the current Codex session.', {
   cwd: { type: 'string' },
   sessionKey: { type: 'string' },
+  conversationId: CONVERSATION_ID_SCHEMA,
 });
 
 const APP_UPLOAD_IMAGE_TOOL = appChatTool('upload_image', 'Save a screenshot for a Codex group chat turn.', {
@@ -407,6 +414,9 @@ const APP_UPLOAD_IMAGE_TOOL = appChatTool('upload_image', 'Save a screenshot for
 
 const APP_CLEAR_CHAT_TOOL = appChatTool('clear_chat', 'Clear a room or the entire group chat history.', {
   roomId: { type: 'string' },
+  conversationId: CONVERSATION_ID_SCHEMA,
+  deleteConversation: { type: 'boolean', description: 'Delete the conversation room metadata along with its messages.' },
+  clearLegacy: { type: 'boolean', description: 'Clear all legacy non-conversation messages.' },
 });
 
 const APP_SET_CWD_TOOL = appChatTool('set_cwd', 'Set the default workspace of the group chat.', {
@@ -423,7 +433,7 @@ const APP_GET_BACKGROUND_TOOL = appChatTool('get_background', 'Read the saved gr
 
 function validateChatArgs(tool, args) {
   if (!isPlainObject(args)) throw new Error(`${tool.name}: arguments must be an object`);
-  const { properties, required } = tool.inputSchema;
+  const { properties, required = [] } = tool.inputSchema;
   for (const [key, value] of Object.entries(args)) {
     if (!Object.hasOwn(properties, key)) throw new Error(`${tool.name}: unknown argument "${key}"`);
     const schema = properties[key];
@@ -438,7 +448,21 @@ function validateChatArgs(tool, args) {
   for (const key of required) {
     if (!args[key]?.trim()) throw new Error(`${tool.name}: "${key}" must be a non-empty string`);
   }
+  if (args.conversationId !== undefined) {
+    const conversationId = args.conversationId.trim();
+    if (!conversationId || conversationId.length > 128) {
+      throw new Error(`${tool.name}: "conversationId" must be non-empty and at most 128 characters`);
+    }
+    return { ...args, conversationId };
+  }
   return args;
+}
+
+const convRoomId = (id) => `conv:${id}`;
+
+function isSameOrDescendant(candidate, root) {
+  const relative = path.relative(root, candidate);
+  return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 function chatQuote(args) {
@@ -507,10 +531,11 @@ function makeShortDescription(text) {
   return Array.from(text).slice(0, 36).join('').trimEnd();
 }
 
-function defaultGroupSessionKeyForCwd(cwd) {
-  const hash = createHash('sha256').update(normalizeCwdPath(cwd)).digest('hex').slice(0, 8);
+function defaultGroupSessionKeyForCwd(cwd, conversationId = null) {
+  const hash = createHash('sha256').update(normalizeCwdPath(cwd));
+  if (conversationId) hash.update('\0').update(conversationId);
   const base = path.basename(cwd).replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'workspace';
-  return `group-${base}-${hash}`;
+  return `group-${base}-${hash.digest('hex').slice(0, 8)}`;
 }
 
 function unquoteGitPath(rawPath) {
@@ -1056,6 +1081,7 @@ function loadConfig() {
   const chatStorePath = process.env.CODEX_CHAT_STORE_PATH?.trim()
     ? path.resolve(process.env.CODEX_CHAT_STORE_PATH.trim())
     : path.join(path.dirname(storePath), 'codex-subagent-chat.json');
+  const syncEventsPath = process.env.CODEX_SYNC_EVENTS_PATH?.trim() || path.join(path.dirname(chatStorePath), 'ag-sync-events.jsonl');
   const jobsDir = resolveIsolatedJobsDir(storePath);
 
   const wrapperPath = process.env.CODEX_WRAPPER_PATH?.trim() || undefined;
@@ -1078,6 +1104,7 @@ function loadConfig() {
     warmIdleMs,
     storePath,
     chatStorePath,
+    syncEventsPath,
     jobsDir,
     wrapperPath,
     codexAnchorPath,
@@ -1474,6 +1501,116 @@ async function main() {
   const inFlightRequests = new Map();
   let shuttingDown = false;
   let shutdownPromise;
+  let syncOffset = chatStore.getSyncOffset(config.syncEventsPath);
+
+  function resolveConversationId({ explicit, hostConversationId, sessionKey, cwd }) {
+    if (explicit) return explicit;
+    if (hostConversationId) return hostConversationId;
+    if (sessionKey) {
+      const conversationId = chatStore.resolveConversationForSession(sessionKey);
+      if (conversationId) return conversationId;
+    }
+    if (cwd) {
+      const normalized = normalizeCwdPath(cwd);
+      for (const conversation of chatStore.getConversations()) {
+        if (!conversation.cwd) continue;
+        const other = normalizeCwdPath(conversation.cwd);
+        if (isSameOrDescendant(normalized, other) || isSameOrDescendant(other, normalized)) return conversation.id;
+      }
+    }
+    return chatStore.getActiveConversationId();
+  }
+
+  function messageRoom({ conversationId, sessionKey, cwd, legacyRoomId = sessionKey || 'default' }) {
+    if (!conversationId) return { conversationId: null, roomId: legacyRoomId };
+    chatStore.upsertConversation({ id: conversationId, cwd, sessionKey });
+    return { conversationId, roomId: convRoomId(conversationId) };
+  }
+
+  function applySyncEvent(event) {
+    if (!isPlainObject(event) || typeof event.conversationId !== 'string') return;
+    const id = event.conversationId.trim();
+    if (!id || id.length > 128) return;
+    const title = typeof event.title === 'string' ? event.title : null;
+    const cwd = typeof event.cwd === 'string' ? event.cwd : null;
+    const updatedAt = typeof event.ts === 'string' && Number.isFinite(Date.parse(event.ts))
+      ? new Date(event.ts).toISOString() : undefined;
+    const metadata = { id, title, cwd, updatedAt };
+    switch (event.type) {
+      case 'conversation_meta':
+        chatStore.upsertConversation(metadata);
+        break;
+      case 'tool_context': {
+        const sessionKey = typeof event.sessionKey === 'string' ? event.sessionKey.trim() : '';
+        chatStore.upsertConversation({ ...metadata, sessionKey });
+        if (!sessionKey) break;
+        chatStore.rebindSessionMessages(sessionKey, id);
+        for (const job of jobs.values()) {
+          if (job.settled || job.conversationId || job.sessionKey !== sessionKey) continue;
+          job.conversationId = id;
+          job.roomId = convRoomId(id);
+        }
+        break;
+      }
+      case 'user_message': {
+        if (typeof event.externalId !== 'string' || !event.externalId || typeof event.text !== 'string') break;
+        const images = Array.isArray(event.images)
+          ? event.images.filter((image) => typeof image?.name === 'string' && typeof image.path === 'string') : [];
+        chatStore.upsertConversation(metadata);
+        chatStore.append({
+          sender: 'user', senderName: '你', target: 'gemini', kind: 'chat',
+          conversationId: id, roomId: convRoomId(id), cwd, externalId: event.externalId, text: event.text,
+          images: images.length ? images : null, createdAt: typeof event.createdAt === 'string' ? event.createdAt : updatedAt,
+        });
+        break;
+      }
+      case 'bind_sidebar_message':
+        if (typeof event.text !== 'string') break;
+        chatStore.upsertConversation(metadata);
+        chatStore.bindRecentUnboundUserMessage(id, event.text);
+        break;
+    }
+  }
+
+  function ingestSyncEvents() {
+    let fd;
+    try {
+      fd = openSync(config.syncEventsPath, 'r');
+    } catch (error) {
+      if (error.code === 'ENOENT') return;
+      throw error;
+    }
+    try {
+      const { size } = fstatSync(fd);
+      let offset = size < syncOffset ? 0 : syncOffset;
+      if (size > offset) {
+        const buffer = Buffer.alloc(size - offset);
+        const bytesRead = readSync(fd, buffer, 0, buffer.length, offset);
+        const end = buffer.subarray(0, bytesRead).lastIndexOf(0x0A);
+        if (end >= 0) {
+          for (const line of buffer.toString('utf8', 0, end).split('\n')) {
+            if (!line.trim()) continue;
+            let event;
+            try {
+              event = JSON.parse(line);
+            } catch (error) {
+              if (!(error instanceof SyntaxError)) throw error;
+              continue;
+            }
+            applySyncEvent(event);
+          }
+          offset += end + 1;
+        }
+      }
+      if (offset !== syncOffset) {
+        // Checkpoint consumed lines so a server restart preserves cleared rooms.
+        chatStore.setSyncOffset(config.syncEventsPath, offset);
+        syncOffset = offset;
+      }
+    } finally {
+      closeSync(fd);
+    }
+  }
 
   const trackOp = (promise) => {
     inFlightOps.add(promise);
@@ -1647,7 +1784,7 @@ async function main() {
     };
   };
 
-  const createJobRecord = (validated) => {
+  const createJobRecord = (validated, { conversationId, roomId }) => {
     const jobId = randomUUID();
     const jobController = new AbortController();
     const nowMs = Date.now();
@@ -1658,6 +1795,8 @@ async function main() {
       sessionKey: validated.sessionKey,
       threadId: validated.threadId,
       cwd: validated.cwd,
+      conversationId,
+      roomId,
       model: validated.model ?? null,
       startedAt: nowMs,
       lastActivityMonoMs: nowMono,
@@ -1687,6 +1826,7 @@ async function main() {
 
   const attachJobCompletion = (job, runPromise) => {
     job.done = runPromise.then((finalResult) => {
+      recordJobChat(job, ingestSyncEvents);
       job.settled = true;
       job.settledAt = Date.now();
       job.result = finalResult;
@@ -1727,7 +1867,8 @@ async function main() {
             text: job._cancelled ? '任务已取消。' : (summary || (finalResult.isError ? '任务执行失败。' : '任务已完成。')),
             detail: fullText.length > 420 ? fullText : null,
             jobId: job.id,
-            roomId: job._chatRoomId ?? job.sessionKey ?? 'default',
+            roomId: job.roomId,
+            conversationId: job.conversationId,
             sessionKey: job.sessionKey,
             cwd: job.cwd,
             model: job.model ?? getEffectiveDefaults().model,
@@ -1756,10 +1897,9 @@ async function main() {
     return job;
   };
 
-  const startBackgroundCodexJob = (validated, initiatedBy = 'gemini', chatRoomId) => {
-    const job = createJobRecord(validated);
+  const startBackgroundCodexJob = (validated, chatRoom, initiatedBy = 'gemini') => {
+    const job = createJobRecord(validated, chatRoom);
     job._initiatedBy = initiatedBy;
-    job._chatRoomId = chatRoomId;
     job._autoClaimOnSettle = initiatedBy === 'user';
     const jobController = job.controller;
 
@@ -1910,8 +2050,8 @@ async function main() {
     return attachJobCompletion(job, runPromise);
   };
 
-  const startBackgroundCompactJob = (validated) => {
-    const job = createJobRecord(validated);
+  const startBackgroundCompactJob = (validated, chatRoom) => {
+    const job = createJobRecord(validated, chatRoom);
     const jobController = job.controller;
 
     const runPromise = (async () => {
@@ -2031,7 +2171,8 @@ async function main() {
     return attachJobCompletion(job, runPromise);
   };
 
-  const handleSubagentCodex = async (rawArgs, requestSignal, progressToken) => {
+  const handleSubagentCodex = async (rawArgs, requestSignal, progressToken, hostConversationId) => {
+    ingestSyncEvents();
     const validated = validateSubagentArgs(rawArgs, {
       model: runtimeDefaults.model ?? config.model,
       permissionMode: config.permissionMode,
@@ -2138,10 +2279,12 @@ async function main() {
       return await trackOp(forkOp);
     }
 
+    const conversationId = resolveConversationId({ ...validated, hostConversationId });
+    const chatRoom = messageRoom({ ...validated, conversationId });
     const job =
       validated.action === 'compact'
-        ? startBackgroundCompactJob(validated)
-        : startBackgroundCodexJob(validated);
+        ? startBackgroundCompactJob(validated, chatRoom)
+        : startBackgroundCodexJob(validated, chatRoom);
     if (validated.action === 'run') {
       recordJobChat(job, () => {
         const preview = validated.prompt.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).join('\n');
@@ -2154,6 +2297,7 @@ async function main() {
           text: `「${validated.description}」\n${preview.slice(0, 220)}`,
           detail: validated.prompt.length > 220 ? validated.prompt : null,
           jobId: job.id,
+          ...chatRoom,
           sessionKey: validated.sessionKey,
           cwd: validated.cwd,
           model: validated.model ?? getEffectiveDefaults().model,
@@ -2187,7 +2331,8 @@ async function main() {
     }
   };
 
-  const handleSubagentCodexWait = async (rawArgs, requestSignal, progressToken, { source = 'model' } = {}) => {
+  const waitForJob = async (rawArgs, requestSignal, progressToken, source) => {
+    ingestSyncEvents();
     const validated = validateWaitArgs(rawArgs, { waitMs: config.waitMs });
     const job = jobs.get(validated.jobId);
     if (!job) {
@@ -2276,6 +2421,9 @@ async function main() {
         kind: 'steer',
         text: validated.steer,
         jobId: job.id,
+        conversationId: job.conversationId,
+        // Legacy model steering was logged by session key, including app group sessions.
+        roomId: job.conversationId ? job.roomId : undefined,
         sessionKey: job.sessionKey,
         cwd: job.cwd,
       }));
@@ -2299,9 +2447,17 @@ async function main() {
     }
   };
 
-  const buildMonitorSnapshot = ({ includeLiveNotes = true } = {}) => {
+  const buildMonitorSnapshot = ({
+    includeLiveNotes = true, boundConversationId = null, hostConversationId = null,
+  } = {}) => {
+    ingestSyncEvents();
     const now = Date.now();
     const sessions = store.list();
+    const conversations = chatStore.getConversations();
+    const effectiveHostCid = hostConversationId ?? null;
+    const effectiveBoundCid = boundConversationId ?? effectiveHostCid ?? chatStore.getActiveConversationId() ?? null;
+    const boundRoomId = effectiveBoundCid ? convRoomId(effectiveBoundCid) : null;
+    const hasConversationMode = Boolean(effectiveHostCid || boundConversationId || conversations.length > 0);
     const inMemoryIds = new Set();
     const activeJobs = [...jobs.values()].map((job) => {
       inMemoryIds.add(job.id);
@@ -2318,6 +2474,8 @@ async function main() {
         jobId: job.id,
         description: job.description,
         sessionKey: job.sessionKey ?? null,
+        conversationId: job.conversationId,
+        roomId: job.roomId,
         threadId: job.threadId ?? null,
         cwd: job.cwd,
         model: job.model ?? getEffectiveDefaults().model,
@@ -2328,40 +2486,85 @@ async function main() {
         ...(fileChanges ? { fileChanges: fileChanges.files, totals: fileChanges.totals } : {}),
       };
     });
-    activeJobs.push(...diskJobs.listUnclaimed(inMemoryIds));
+    for (const job of diskJobs.listUnclaimed(inMemoryIds)) {
+      const conversationId = job.sessionKey ? chatStore.resolveConversationForSession(job.sessionKey) : null;
+      activeJobs.push({ ...job, conversationId, roomId: conversationId ? convRoomId(conversationId) : null });
+    }
     const chatMessages = chatStore.listMessages();
     const defaultCwd = chatStore.getMeta().defaultCwd || sessions[0]?.cwd
       || activeJobs[0]?.cwd || recentCompletedJobs[0]?.cwd || null;
     const groupSessionKey = defaultCwd ? defaultGroupSessionKeyForCwd(defaultCwd) : null;
     const knownWorkspaces = [...new Set([
       defaultCwd,
+      ...conversations.map((conversation) => conversation.cwd),
       ...[sessions, activeJobs, recentCompletedJobs, chatMessages].flatMap((items) => items.map((item) => item.cwd)),
     ].filter(Boolean))];
-    const rooms = new Map();
-    const getRoom = (id, cwd) => {
-      if (!rooms.has(id)) {
-        rooms.set(id, { id, label: id === 'default' ? '默认群聊' : id, cwd: null, count: 0, running: false });
+    const legacyCount = chatMessages.filter((message) => !message.conversationId).length;
+    const chatRooms = [{ id: 'all', label: '全部消息', kind: 'all', count: chatMessages.length }];
+    if (hasConversationMode) {
+      const messageCounts = new Map();
+      for (const { roomId } of chatMessages) {
+        messageCounts.set(roomId, (messageCounts.get(roomId) ?? 0) + 1);
       }
-      const room = rooms.get(id);
-      room.cwd ||= (id === 'default' ? defaultCwd : cwd) || cwd || null;
-      return room;
-    };
-    for (const session of sessions) {
-      if (session.sessionKey) {
-        getRoom(session.sessionKey === groupSessionKey ? 'default' : session.sessionKey, session.cwd);
+      const runningJobs = activeJobs.filter((job) => job.status === 'running');
+      const runningRooms = new Set(runningJobs.map((job) => job.roomId));
+      const conversationRooms = conversations.map(({ id, title, cwd }) => {
+        const roomId = convRoomId(id);
+        return {
+          id: roomId,
+          label: title || (cwd && path.basename(cwd)) || `对话 ${id.slice(0, 6)}`,
+          kind: 'conversation',
+          conversationId: id,
+          isCurrent: id === (effectiveHostCid ?? effectiveBoundCid),
+          cwd,
+          count: messageCounts.get(roomId) ?? 0,
+          running: runningRooms.has(roomId),
+        };
+      });
+      const boundIndex = conversationRooms.findIndex((room) => room.id === boundRoomId);
+      if (boundIndex > 0) {
+        conversationRooms.unshift(...conversationRooms.splice(boundIndex, 1));
+      } else if (boundRoomId && boundIndex === -1) {
+        conversationRooms.unshift({
+          id: boundRoomId, label: '当前对话', kind: 'conversation', conversationId: effectiveBoundCid,
+          isCurrent: true, cwd: null, count: 0, running: false,
+        });
       }
-    }
-    for (const job of activeJobs) {
-      if (job.sessionKey || job.status === 'running') {
-        const id = job.sessionKey === groupSessionKey ? 'default' : job.sessionKey ?? 'default';
-        const room = getRoom(id, job.cwd);
-        room.running ||= job.status === 'running';
+      chatRooms.push(...conversationRooms);
+      const coveredSessionKeys = new Set(conversations.flatMap((conversation) => conversation.sessionKeys));
+      const legacyRunning = runningJobs.some((job) => !job.conversationId)
+        || sessions.some((session) => session.active && !coveredSessionKeys.has(session.sessionKey));
+      if (legacyCount > 0 || legacyRunning) {
+        chatRooms.push({ id: 'legacy', label: '历史归档', kind: 'legacy', cwd: null, count: legacyCount, running: legacyRunning });
       }
+    } else {
+      const rooms = new Map();
+      const getRoom = (id, cwd) => {
+        if (!rooms.has(id)) {
+          rooms.set(id, { id, label: id === 'default' ? '默认群聊' : id, cwd: null, count: 0, running: false });
+        }
+        const room = rooms.get(id);
+        room.cwd ||= (id === 'default' ? defaultCwd : cwd) || cwd || null;
+        return room;
+      };
+      for (const session of sessions) {
+        if (session.sessionKey) {
+          getRoom(session.sessionKey === groupSessionKey ? 'default' : session.sessionKey, session.cwd);
+        }
+      }
+      for (const job of activeJobs) {
+        if (job.sessionKey || job.status === 'running') {
+          const id = job.sessionKey === groupSessionKey ? 'default' : job.sessionKey ?? 'default';
+          const room = getRoom(id, job.cwd);
+          room.running ||= job.status === 'running';
+        }
+      }
+      for (const message of [...chatMessages].reverse()) {
+        getRoom(message.roomId, message.cwd).count += 1;
+      }
+      rooms.delete('all');
+      chatRooms.push(...rooms.values());
     }
-    for (const message of [...chatMessages].reverse()) {
-      getRoom(message.roomId, message.cwd).count += 1;
-    }
-    rooms.delete('all');
     const { hasImage, softness, revision } = readChatBackgroundMeta();
     return {
       sessions,
@@ -2375,20 +2578,32 @@ async function main() {
       defaultCwd,
       groupSessionKey,
       knownWorkspaces,
-      chatRooms: [{ id: 'all', label: '全部消息', count: chatMessages.length }, ...rooms.values()],
+      hostConversationId: effectiveHostCid,
+      activeConversationId: effectiveBoundCid,
+      boundRoomId,
+      conversations,
+      legacyCount,
+      chatRooms,
       chatBackground: { hasImage, softness, revision },
       chatAvatars: mapChatAvatars(readChatAvatarsMeta(), (avatar) => avatar?.revision ?? null),
     };
   };
 
-  const handleListSessions = async (rawArgs) => {
+  const handleSubagentCodexWait = async (
+    rawArgs, requestSignal, progressToken, hostConversationId, { source = 'model' } = {},
+  ) => {
+    const result = await waitForJob(rawArgs, requestSignal, progressToken, source);
+    return source === 'app' ? { ...result, structuredContent: buildMonitorSnapshot({ hostConversationId }) } : result;
+  };
+
+  const handleListSessions = async (rawArgs, hostConversationId) => {
     if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
       throw new Error('subagent_codex_list_sessions: arguments must be an object');
     }
     if (isPlainObject(rawArgs) && Object.keys(rawArgs).length > 0) {
       throw new Error(`subagent_codex_list_sessions: unknown argument "${Object.keys(rawArgs)[0]}"`);
     }
-    const snapshot = buildMonitorSnapshot({ includeLiveNotes: false });
+    const snapshot = buildMonitorSnapshot({ includeLiveNotes: false, hostConversationId });
     return {
       content: [
         {
@@ -2400,12 +2615,13 @@ async function main() {
     };
   };
 
-  const handleMonitor = async (rawArgs) => {
-    if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
-      throw new Error('subagent_codex_monitor: arguments must be an object');
-    }
-    if (rawArgs?.cwd !== undefined) chatStore.setDefaultCwd(assertUsableCwd('cwd', rawArgs.cwd));
-    const snapshot = buildMonitorSnapshot({ includeLiveNotes: false });
+  const handleMonitor = async (rawArgs, hostConversationId) => {
+    ingestSyncEvents();
+    const args = validateChatArgs(MONITOR_TOOL, rawArgs === undefined ? {} : rawArgs);
+    const cwd = args.cwd === undefined ? undefined : assertUsableCwd('cwd', args.cwd);
+    if (cwd !== undefined) chatStore.setDefaultCwd(cwd);
+    const boundConversationId = resolveConversationId({ explicit: args.conversationId, hostConversationId, cwd });
+    const snapshot = buildMonitorSnapshot({ includeLiveNotes: false, boundConversationId, hostConversationId });
     const runningCount = snapshot.activeJobs.filter((j) => j.status === 'running').length;
     return {
       content: [
@@ -2418,15 +2634,15 @@ async function main() {
     };
   };
 
-  const handleAppSnapshot = async (rawArgs = {}) => {
-    if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
-      throw new Error('subagent_codex_app_snapshot: arguments must be an object');
-    }
-    const snapshot = buildMonitorSnapshot();
-    if (rawArgs?.includeBackground === true) {
+  const handleAppSnapshot = async (rawArgs = {}, hostConversationId) => {
+    const args = validateChatArgs(APP_SNAPSHOT_TOOL, rawArgs);
+    const snapshot = buildMonitorSnapshot({
+      hostConversationId, boundConversationId: args.conversationId ?? hostConversationId ?? null,
+    });
+    if (args.includeBackground === true) {
       snapshot.chatBackgroundData = handleAppGetBackground({}).structuredContent;
     }
-    if (rawArgs?.includeAvatars === true) {
+    if (args.includeAvatars === true) {
       snapshot.chatAvatarsData = mapChatAvatars(readChatAvatarsMeta(), (avatar) => {
         if (avatar === null) return null;
         const bytes = readFileSync(path.join(chatAssetsDir, avatar.filename));
@@ -2439,25 +2655,31 @@ async function main() {
     };
   };
 
-  const chatResponse = (text, isError = false, includeLiveNotes = true) => ({
+  const chatResponse = (text, isError, includeLiveNotes, hostConversationId) => ({
     ...(isError ? { isError: true } : {}),
     content: [{ type: 'text', text }],
-    structuredContent: buildMonitorSnapshot({ includeLiveNotes }),
+    structuredContent: buildMonitorSnapshot({ includeLiveNotes, hostConversationId }),
   });
 
-  const handleChat = (rawArgs) => {
-    const { message, kind = 'chat', target = 'all', sessionKey, cwd: rawCwd } = validateChatArgs(CHAT_TOOL, rawArgs);
+  const handleChat = (rawArgs, hostConversationId) => {
+    ingestSyncEvents();
+    const { message, kind = 'chat', target = 'all', sessionKey, cwd: rawCwd, conversationId: explicit } = validateChatArgs(CHAT_TOOL, rawArgs);
     const cwd = rawCwd === undefined ? undefined : assertUsableCwd('cwd', rawCwd);
     if (cwd !== undefined) chatStore.setDefaultCwd(cwd);
-    chatStore.append({ sender: 'gemini', senderName: '哈基米', target, kind, text: message.trim(), sessionKey, cwd });
-    return chatResponse('Posted to group chat.', false, false);
+    const conversationId = resolveConversationId({ explicit, hostConversationId, sessionKey, cwd });
+    const room = messageRoom({ conversationId, sessionKey, cwd });
+    chatStore.append({ sender: 'gemini', senderName: '哈基米', target, kind, text: message.trim(), sessionKey, cwd, ...room });
+    return chatResponse('Posted to group chat.', false, false, hostConversationId);
   };
 
-  const handleAppChatPost = (rawArgs) => {
+  const handleAppChatPost = (rawArgs, hostConversationId) => {
+    ingestSyncEvents();
     const args = validateChatArgs(APP_CHAT_POST_TOOL, rawArgs);
-    const { text, target = 'gemini', sessionKey, cwd } = args;
-    chatStore.append({ sender: 'user', senderName: '你', target, kind: 'chat', text: text.trim(), quote: chatQuote(args), sessionKey, cwd });
-    return chatResponse('已记录群消息。');
+    const { text, target = 'gemini', sessionKey, cwd, conversationId: explicit } = args;
+    const conversationId = resolveConversationId({ explicit, hostConversationId, sessionKey, cwd });
+    const room = messageRoom({ conversationId, sessionKey, cwd });
+    chatStore.append({ sender: 'user', senderName: '你', target, kind: 'chat', text: text.trim(), quote: chatQuote(args), sessionKey, cwd, ...room });
+    return chatResponse('已记录群消息。', false, true, hostConversationId);
   };
 
   const latestJobCwd = () => {
@@ -2469,15 +2691,20 @@ async function main() {
     return candidates.filter((job) => job.cwd).sort((a, b) => b.at - a.at)[0]?.cwd;
   };
 
-  const handleAppSendCodex = async (rawArgs, requestSignal) => {
+  const handleAppSendCodex = async (rawArgs, requestSignal, hostConversationId) => {
+    ingestSyncEvents();
     const args = validateChatArgs(APP_SEND_CODEX_TOOL, rawArgs);
     const text = (args.text ?? '').trim();
     const explicitSessionKey = args.sessionKey === undefined ? undefined : validateSessionKey(args.sessionKey);
     const sessionCwd = explicitSessionKey === undefined
       ? undefined : store.list().find((session) => session.sessionKey === explicitSessionKey)?.cwd;
-    const targetCwd = args.cwd ?? sessionCwd ?? chatStore.getMeta().defaultCwd ?? latestJobCwd();
+    const conversationId = resolveConversationId({
+      explicit: args.conversationId, hostConversationId, sessionKey: explicitSessionKey, cwd: args.cwd ?? sessionCwd,
+    });
+    const conversationCwd = chatStore.getConversations().find(({ id }) => id === conversationId)?.cwd;
+    const targetCwd = args.cwd ?? sessionCwd ?? conversationCwd ?? chatStore.getMeta().defaultCwd ?? latestJobCwd();
     if (targetCwd === undefined) {
-      return chatResponse('尚未设置工作区路径，请先在顶部设置工作区目录，或先 @哈基米 发起一次任务。', true);
+      return chatResponse('尚未设置工作区路径，请先在顶部设置工作区目录，或先 @哈基米 发起一次任务。', true, true, hostConversationId);
     }
     const resolvedCwd = assertUsableCwd('cwd', targetCwd);
     const rawImagePaths = Array.isArray(args.images) ? [...args.images] : [];
@@ -2492,20 +2719,21 @@ async function main() {
     }
     const validatedImages = validateLocalImages(rawImagePaths, resolvedCwd, { toolName: APP_SEND_CODEX_TOOL.name });
     if (!text && !validatedImages.length) {
-      return chatResponse('请输入消息或附带截图。', true);
+      return chatResponse('请输入消息或附带截图。', true, true, hostConversationId);
     }
-    const effectiveSessionKey = explicitSessionKey ?? defaultGroupSessionKeyForCwd(resolvedCwd);
-    const roomId = explicitSessionKey || 'default';
+    const effectiveSessionKey = explicitSessionKey ?? defaultGroupSessionKeyForCwd(resolvedCwd, conversationId);
     const quote = chatQuote(args);
     const message = text || '请查看附带截图。';
     const prompt = quote ? `[引用 ${quote.senderName} 的消息：${quote.text}]\n\n${message}` : message;
     const sandbox = args.sandbox ?? 'workspace-write';
-    const runningJobs = [...jobs.values()].filter((job) => !job.settled && !job.controller.signal.aborted);
+    const runningJobs = [...jobs.values()].filter((job) =>
+      !job.settled && !job.controller.signal.aborted && (!conversationId || job.conversationId === conversationId));
     const job = runningJobs.find((item) => item.sessionKey === effectiveSessionKey)
       ?? (explicitSessionKey === undefined && runningJobs.length === 1 ? runningJobs[0] : undefined);
-    const recordUserMessage = () => chatStore.append({
-      sender: 'user', senderName: '你', target: 'codex', kind: 'chat', text, quote, roomId,
-      sessionKey: effectiveSessionKey, cwd: resolvedCwd, sandbox,
+    const getChatRoom = (sessionKey) => messageRoom({ conversationId, sessionKey, cwd: resolvedCwd, legacyRoomId: explicitSessionKey || 'default' });
+    const recordUserMessage = (room, sessionKey) => chatStore.append({
+      sender: 'user', senderName: '你', target: 'codex', kind: 'chat', text, quote, ...room,
+      sessionKey, cwd: resolvedCwd, sandbox,
       images: validatedImages.length ? validatedImages.map((p) => ({ name: path.basename(p), path: p })) : null,
     });
     if (job?.activeRun && typeof job.activeRun.steer === 'function') {
@@ -2513,8 +2741,9 @@ async function main() {
         { type: 'text', text: prompt },
         ...validatedImages.map((p) => ({ type: 'localImage', path: p })),
       ], { signal: requestSignal });
-      recordUserMessage();
-      return chatResponse('已向运行中的啥子龙发送纠偏指令。');
+      const sessionKey = conversationId ? job.sessionKey : effectiveSessionKey;
+      recordUserMessage(getChatRoom(sessionKey), sessionKey);
+      return chatResponse('已向运行中的啥子龙发送纠偏指令。', false, true, hostConversationId);
     }
     const validated = validateSubagentArgs({
       description: args.description?.trim() || makeShortDescription(message),
@@ -2529,30 +2758,37 @@ async function main() {
       reasoningEffort: runtimeDefaults.reasoningEffort ?? config.reasoningEffort,
       waitMs: config.waitMs,
     });
-    recordUserMessage();
-    startBackgroundCodexJob(validated, 'user', roomId);
-    return chatResponse('已发送给啥子龙开始执行。');
+    const room = getChatRoom(effectiveSessionKey);
+    recordUserMessage(room, effectiveSessionKey);
+    startBackgroundCodexJob(validated, room, 'user');
+    return chatResponse('已发送给啥子龙开始执行。', false, true, hostConversationId);
   };
 
-  const handleAppNewTopic = async (rawArgs, requestSignal) => {
+  const handleAppNewTopic = async (rawArgs, requestSignal, hostConversationId) => {
+    ingestSyncEvents();
     const args = validateChatArgs(APP_NEW_TOPIC_TOOL, rawArgs);
-    const targetCwd = args.cwd ? assertUsableCwd('cwd', args.cwd) : chatStore.getMeta().defaultCwd;
-    const targetKey = args.sessionKey
-      ? validateSessionKey(args.sessionKey) : (targetCwd ? defaultGroupSessionKeyForCwd(targetCwd) : undefined);
+    const cwd = args.cwd ? assertUsableCwd('cwd', args.cwd) : undefined;
+    const sessionKey = args.sessionKey ? validateSessionKey(args.sessionKey) : undefined;
+    const conversationId = resolveConversationId({ explicit: args.conversationId, hostConversationId, sessionKey, cwd });
+    const conversationCwd = chatStore.getConversations().find(({ id }) => id === conversationId)?.cwd;
+    const targetCwd = cwd ?? conversationCwd ?? chatStore.getMeta().defaultCwd;
+    const targetKey = sessionKey ?? (targetCwd ? defaultGroupSessionKeyForCwd(targetCwd, conversationId) : undefined);
     if (targetCwd && targetKey) {
       const owned = await store.getOwnedThread({ sessionKey: targetKey, cwd: targetCwd });
       if (owned?.active || [...jobs.values()].some((job) => !job.settled && job.sessionKey === targetKey)) {
-        return chatResponse('啥子龙正在运行中，请先等待完成或取消后再新开话题。', true);
+        return chatResponse('啥子龙正在运行中，请先等待完成或取消后再新开话题。', true, true, hostConversationId);
       }
       if (owned) {
-        await handleSubagentCodex({ action: 'close', cwd: targetCwd, sessionKey: targetKey }, requestSignal);
+        await handleSubagentCodex({ action: 'close', cwd: targetCwd, sessionKey: targetKey }, requestSignal, undefined, hostConversationId);
       }
     }
     chatStore.append({
       sender: 'system', senderName: '系统', kind: 'status', text: '已开启新话题，啥子龙将重新开始对话',
-      roomId: args.sessionKey || 'default', cwd: targetCwd ?? null,
+      ...messageRoom({ conversationId, sessionKey: targetKey, cwd: targetCwd, legacyRoomId: sessionKey || 'default' }),
+      sessionKey: conversationId ? targetKey : undefined,
+      cwd: targetCwd,
     });
-    return chatResponse('已开启新话题。');
+    return chatResponse('已开启新话题。', false, true, hostConversationId);
   };
 
   const handleAppUploadImage = (rawArgs) => {
@@ -2591,21 +2827,36 @@ async function main() {
     };
   };
 
-  const handleAppClearChat = (rawArgs) => {
-    const { roomId } = validateChatArgs(APP_CLEAR_CHAT_TOOL, rawArgs);
-    chatStore.clear(roomId);
-    return chatResponse('已清空群聊记录。');
+  const handleAppClearChat = (rawArgs, hostConversationId) => {
+    ingestSyncEvents();
+    const { roomId, conversationId, clearLegacy, deleteConversation } = validateChatArgs(APP_CLEAR_CHAT_TOOL, rawArgs);
+    if (clearLegacy === true) {
+      chatStore.clear('legacy');
+      return chatResponse('已清理全部历史归档记录。', false, true, hostConversationId);
+    }
+    if (deleteConversation === true) {
+      if (!conversationId) {
+        return chatResponse('删除对话需要指定 conversationId。', true, true, hostConversationId);
+      }
+      if ([...jobs.values()].some((job) => !job.settled && job.conversationId === conversationId)) {
+        return chatResponse('该对话有任务正在运行，请先等待完成或取消后再删除。', true, true, hostConversationId);
+      }
+      chatStore.deleteConversation(conversationId);
+      return chatResponse('已删除该对话记录。', false, true, hostConversationId);
+    }
+    chatStore.clear(conversationId ? convRoomId(conversationId) : roomId);
+    return chatResponse('已清空群聊记录。', false, true, hostConversationId);
   };
 
-  const handleAppSetCwd = (rawArgs) => {
+  const handleAppSetCwd = (rawArgs, hostConversationId) => {
     const args = validateChatArgs(APP_SET_CWD_TOOL, rawArgs);
     const cwd = assertUsableCwd('cwd', args.cwd);
     chatStore.setDefaultCwd(cwd);
     chatStore.append({ sender: 'system', senderName: '系统', kind: 'status', text: `工作区已切换至 ${cwd}`, cwd });
-    return chatResponse('已设置工作区。');
+    return chatResponse('已设置工作区。', false, true, hostConversationId);
   };
 
-  const handleAppSetBackground = (rawArgs) => {
+  const handleAppSetBackground = (rawArgs, hostConversationId) => {
     const { dataUrl, softness, clear } = validateChatArgs(APP_SET_BACKGROUND_TOOL, rawArgs);
     const meta = readChatBackgroundMeta();
     const previousFilename = meta.filename;
@@ -2617,7 +2868,7 @@ async function main() {
         ...DEFAULT_CHAT_BACKGROUND,
         softness: softness === undefined ? DEFAULT_CHAT_BACKGROUND.softness : meta.softness,
       });
-      return chatResponse('已恢复默认背景。');
+      return chatResponse('已恢复默认背景。', false, true, hostConversationId);
     }
 
     if (dataUrl !== undefined) {
@@ -2645,7 +2896,7 @@ async function main() {
     if (previousFilename && previousFilename !== meta.filename) {
       rmSync(path.join(chatAssetsDir, previousFilename), { force: true });
     }
-    return chatResponse(dataUrl ? '已更新聊天背景。' : '已调整背景柔化。');
+    return chatResponse(dataUrl ? '已更新聊天背景。' : '已调整背景柔化。', false, true, hostConversationId);
   };
 
   const handleAppGetBackground = (rawArgs) => {
@@ -2670,68 +2921,64 @@ async function main() {
     };
   };
 
-  const handleAppSteer = async (rawArgs, requestSignal) => {
+  const handleAppSteer = async (rawArgs, requestSignal, hostConversationId) => {
     if (!isPlainObject(rawArgs)) {
       throw new Error('subagent_codex_app_steer: arguments must be an object');
     }
-    const res = await handleSubagentCodexWait(
+    return await handleSubagentCodexWait(
       { jobId: rawArgs.jobId, steer: rawArgs.steer, waitMs: 3000 },
       requestSignal,
       undefined,
+      hostConversationId,
       { source: 'app' },
     );
-    return {
-      ...(res.isError ? { isError: true } : {}),
-      content: res.content ?? [{ type: 'text', text: 'Steer dispatched.' }],
-      structuredContent: buildMonitorSnapshot(),
-    };
   };
 
-  const handleAppCancel = async (rawArgs, requestSignal) => {
+  const handleAppCancel = async (rawArgs, requestSignal, hostConversationId) => {
     if (!isPlainObject(rawArgs)) {
       throw new Error('subagent_codex_app_cancel: arguments must be an object');
     }
-    const res = await handleSubagentCodexWait(
+    return await handleSubagentCodexWait(
       { jobId: rawArgs.jobId, cancel: true },
       requestSignal,
+      undefined,
+      hostConversationId,
+      { source: 'app' },
     );
-    return {
-      ...(res.isError ? { isError: true } : {}),
-      content: res.content ?? [{ type: 'text', text: 'Job cancelled.' }],
-      structuredContent: buildMonitorSnapshot(),
-    };
   };
 
-  const handleAppCloseSession = async (rawArgs, requestSignal) => {
-    if (!isPlainObject(rawArgs)) {
-      throw new Error('subagent_codex_app_close_session: arguments must be an object');
-    }
-    if (rawArgs.newTopic === true) {
+  const handleAppCloseSession = async (rawArgs, requestSignal, hostConversationId) => {
+    const { cwd, sessionKey, threadId, newTopic, conversationId } = validateChatArgs(APP_CLOSE_SESSION_TOOL, rawArgs);
+    if (newTopic === true) {
       return await handleAppNewTopic(
         {
-          ...(rawArgs.cwd !== undefined ? { cwd: rawArgs.cwd } : {}),
-          ...(rawArgs.sessionKey !== undefined ? { sessionKey: rawArgs.sessionKey } : {}),
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(sessionKey !== undefined ? { sessionKey } : {}),
+          ...(conversationId !== undefined ? { conversationId } : {}),
         },
         requestSignal,
+        hostConversationId,
       );
     }
     const res = await handleSubagentCodex(
       {
         action: 'close',
-        cwd: rawArgs.cwd,
-        ...(typeof rawArgs.sessionKey === 'string' && rawArgs.sessionKey ? { sessionKey: rawArgs.sessionKey } : {}),
-        ...(typeof rawArgs.threadId === 'string' && rawArgs.threadId ? { threadId: rawArgs.threadId } : {}),
+        cwd,
+        ...(sessionKey ? { sessionKey } : {}),
+        ...(threadId ? { threadId } : {}),
       },
       requestSignal,
+      undefined,
+      hostConversationId,
     );
     return {
       ...(res.isError ? { isError: true } : {}),
       content: res.content ?? [{ type: 'text', text: 'Session closed.' }],
-      structuredContent: buildMonitorSnapshot(),
+      structuredContent: buildMonitorSnapshot({ boundConversationId: conversationId, hostConversationId }),
     };
   };
 
-  const handleAppSetAvatar = (rawArgs) => {
+  const handleAppSetAvatar = (rawArgs, hostConversationId) => {
     const { avatarRole: role, avatarDataUrl: dataUrl, avatarClear: clear } = rawArgs;
     if (!CHAT_AVATAR_ROLES.includes(role)) throw new Error('avatarRole 必须是 gemini、codex 或 user。');
     if (clear !== undefined && typeof clear !== 'boolean') throw new Error('avatarClear 必须是布尔值。');
@@ -2763,23 +3010,23 @@ async function main() {
     if (previous && previous.filename !== avatar?.filename) {
       rmSync(path.join(chatAssetsDir, previous.filename), { force: true });
     }
-    return chatResponse(clear === true ? '已恢复默认头像。' : '已更新成员头像。');
+    return chatResponse(clear === true ? '已恢复默认头像。' : '已更新成员头像。', false, true, hostConversationId);
   };
 
-  const handleAppSetDefaults = async (rawArgs) => {
+  const handleAppSetDefaults = async (rawArgs, hostConversationId) => {
     if (!isPlainObject(rawArgs)) {
       throw new Error('subagent_codex_app_set_defaults: arguments must be an object');
     }
-    if ('avatarRole' in rawArgs && rawArgs.avatarRole !== undefined) return handleAppSetAvatar(rawArgs);
+    if ('avatarRole' in rawArgs && rawArgs.avatarRole !== undefined) return handleAppSetAvatar(rawArgs, hostConversationId);
     if ('bgDataUrl' in rawArgs || 'bgSoftness' in rawArgs || 'bgClear' in rawArgs) {
       return handleAppSetBackground({
         ...(rawArgs.bgDataUrl !== undefined ? { dataUrl: rawArgs.bgDataUrl } : {}),
         ...(rawArgs.bgSoftness !== undefined ? { softness: rawArgs.bgSoftness } : {}),
         ...(rawArgs.bgClear !== undefined ? { clear: rawArgs.bgClear } : {}),
-      });
+      }, hostConversationId);
     }
     if ('background' in rawArgs && rawArgs.background !== undefined) {
-      return handleAppSetBackground(rawArgs.background);
+      return handleAppSetBackground(rawArgs.background, hostConversationId);
     }
     if ('model' in rawArgs) {
       if (rawArgs.model === null || rawArgs.model === '') {
@@ -2801,7 +3048,7 @@ async function main() {
     }
     return {
       content: [{ type: 'text', text: JSON.stringify(runtimeDefaults) }],
-      structuredContent: buildMonitorSnapshot(),
+      structuredContent: buildMonitorSnapshot({ hostConversationId }),
     };
   };
 
@@ -2918,6 +3165,9 @@ async function main() {
       const toolName = isPlainObject(params) ? params.name : undefined;
       const toolArgs = isPlainObject(params) ? (params.arguments ?? {}) : {};
       const meta = isPlainObject(params) && isPlainObject(params._meta) ? params._meta : undefined;
+      const rawConversationId = meta?.['antigravity.google/conversation_id'];
+      const trimmedConversationId = typeof rawConversationId === 'string' ? rawConversationId.trim() : '';
+      const hostConversationId = trimmedConversationId && trimmedConversationId.length <= 128 ? trimmedConversationId : undefined;
       const progressToken =
         meta && ((typeof meta.progressToken === 'string' && meta.progressToken.length > 0) || Number.isInteger(meta.progressToken))
           ? meta.progressToken
@@ -2928,39 +3178,39 @@ async function main() {
       try {
         let result;
         if (toolName === 'subagent_codex') {
-          result = await handleSubagentCodex(toolArgs, controller.signal, progressToken);
+          result = await handleSubagentCodex(toolArgs, controller.signal, progressToken, hostConversationId);
         } else if (toolName === 'subagent_codex_wait') {
-          result = await handleSubagentCodexWait(toolArgs, controller.signal, progressToken);
+          result = await handleSubagentCodexWait(toolArgs, controller.signal, progressToken, hostConversationId);
         } else if (toolName === 'subagent_codex_list_sessions') {
-          result = await handleListSessions(toolArgs);
+          result = await handleListSessions(toolArgs, hostConversationId);
         } else if (toolName === 'subagent_codex_monitor') {
-          result = await handleMonitor(toolArgs);
+          result = await handleMonitor(toolArgs, hostConversationId);
         } else if (toolName === CHAT_TOOL.name) {
-          result = handleChat(toolArgs);
+          result = handleChat(toolArgs, hostConversationId);
         } else if (toolName === APP_SNAPSHOT_TOOL.name || toolName === 'subagent_codex_app_snapshot') {
-          result = await handleAppSnapshot(toolArgs);
+          result = await handleAppSnapshot(toolArgs, hostConversationId);
         } else if (toolName === APP_STEER_TOOL.name || toolName === 'subagent_codex_app_steer') {
-          result = await handleAppSteer(toolArgs, controller.signal);
+          result = await handleAppSteer(toolArgs, controller.signal, hostConversationId);
         } else if (toolName === APP_CANCEL_TOOL.name || toolName === 'subagent_codex_app_cancel') {
-          result = await handleAppCancel(toolArgs, controller.signal);
+          result = await handleAppCancel(toolArgs, controller.signal, hostConversationId);
         } else if (toolName === APP_CLOSE_SESSION_TOOL.name || toolName === 'subagent_codex_app_close_session') {
-          result = await handleAppCloseSession(toolArgs, controller.signal);
+          result = await handleAppCloseSession(toolArgs, controller.signal, hostConversationId);
         } else if (toolName === APP_SET_DEFAULTS_TOOL.name || toolName === 'subagent_codex_app_set_defaults') {
-          result = await handleAppSetDefaults(toolArgs);
+          result = await handleAppSetDefaults(toolArgs, hostConversationId);
         } else if (toolName === APP_CHAT_POST_TOOL.name || toolName === 'subagent_codex_app_chat_post') {
-          result = handleAppChatPost(toolArgs);
+          result = handleAppChatPost(toolArgs, hostConversationId);
         } else if (toolName === APP_SEND_CODEX_TOOL.name || toolName === 'subagent_codex_app_send_codex') {
-          result = await handleAppSendCodex(toolArgs, controller.signal);
+          result = await handleAppSendCodex(toolArgs, controller.signal, hostConversationId);
         } else if (toolName === APP_NEW_TOPIC_TOOL.name || toolName === 'subagent_codex_app_new_topic') {
-          result = await handleAppNewTopic(toolArgs, controller.signal);
+          result = await handleAppNewTopic(toolArgs, controller.signal, hostConversationId);
         } else if (toolName === APP_UPLOAD_IMAGE_TOOL.name || toolName === 'subagent_codex_app_upload_image') {
           result = handleAppUploadImage(toolArgs);
         } else if (toolName === APP_CLEAR_CHAT_TOOL.name || toolName === 'subagent_codex_app_clear_chat') {
-          result = handleAppClearChat(toolArgs);
+          result = handleAppClearChat(toolArgs, hostConversationId);
         } else if (toolName === APP_SET_CWD_TOOL.name || toolName === 'subagent_codex_app_set_cwd') {
-          result = handleAppSetCwd(toolArgs);
+          result = handleAppSetCwd(toolArgs, hostConversationId);
         } else if (toolName === APP_SET_BACKGROUND_TOOL.name || toolName === 'subagent_codex_app_set_background') {
-          result = handleAppSetBackground(toolArgs);
+          result = handleAppSetBackground(toolArgs, hostConversationId);
         } else if (toolName === APP_GET_BACKGROUND_TOOL.name || toolName === 'subagent_codex_app_get_background') {
           result = handleAppGetBackground(toolArgs);
         } else {

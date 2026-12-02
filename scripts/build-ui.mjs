@@ -174,7 +174,7 @@ const html = `<!DOCTYPE html>
   }
   .running .dot { animation: pulse 1.6s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: .38; transform: scale(.8); } }
-  #room-select { max-width: 144px; text-overflow: ellipsis; }
+  #room-select { max-width: 176px; text-overflow: ellipsis; }
   .workspace-button { max-width: 136px; }
   .workspace-button span { overflow: hidden; text-overflow: ellipsis; }
   .icon-button { display: grid; place-items: center; flex: none; width: 24px; height: 24px; padding: 0; color: var(--muted); }
@@ -192,7 +192,7 @@ const html = `<!DOCTYPE html>
   .drawer-actions { flex-wrap: wrap; }
   .drawer-actions .toggle-label { margin-left: 4px; }
   .workspace-form { display: grid; gap: 4px; }
-  .workspace-form label, #sessions-region h2 { font-size: 12px; font-weight: 650; }
+  .workspace-form label, #rooms-region h2, #sessions-region h2 { font-size: 12px; font-weight: 650; }
   .workspace-fields { display: flex; gap: 4px; }
   .workspace-fields input { flex: 1; padding: 4px 8px; background: var(--canvas); border: 1px solid var(--border); border-radius: 8px; }
   .workspace-fields select { max-width: 128px; }
@@ -223,6 +223,11 @@ const html = `<!DOCTYPE html>
   .session-label { display: grid; min-width: 0; font-size: 11px; color: var(--muted); }
   .session-label :is(strong, span) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .session-label strong { color: var(--text); }
+  .rooms-heading, .room-title, .room-actions { display: flex; align-items: center; gap: 4px; }
+  .rooms-heading { justify-content: space-between; flex-wrap: wrap; }
+  .room-actions { flex: none; }
+  .rooms-heading button, .room-actions button { min-height: 22px; padding: 0 6px; font-size: 11px; }
+  .room-current { flex: none; padding: 0 5px; border-radius: 999px; background: var(--hover); font-size: 10px; }
   .context-meter { display: block; width: 100%; height: 8px; margin-top: 4px; accent-color: var(--focus); }
   .banner {
     flex: none;
